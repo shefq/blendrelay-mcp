@@ -223,6 +223,18 @@ def record_job_outcome(state, action, operation_id, error=None):
             state['agent_job_errors'] = []
 
 
+def startup_error(log_text):
+    """What an agent printed when it refused to start, or '' when it got as far as working.
+
+    A run that works writes a long stream of JSON events; one that stops at once leaves
+    a line or two of plain text, and that text is the reason.
+    """
+    lines = [line.strip() for line in str(log_text or '').splitlines() if line.strip()]
+    if not lines or len(lines) > 6 or any(line.startswith(('{', '[')) for line in lines):
+        return ''
+    return lines[-1][:220]
+
+
 def agent_failure(exit_code, message='', log_text='', blender_errors=(), expected_edit=False,
                   successful_edits=0, agent=''):
     """Return a failure reason when a CLI incorrectly exits zero.
@@ -250,6 +262,9 @@ def agent_failure(exit_code, message='', log_text='', blender_errors=(), expecte
     if agent.lower() == 'opencode' and opencode_run_failed(log_text):
         return 'OpenCode reported an error; see the run log for details.'
     if exit_code:
+        reason = startup_error(log_text)
+        if reason:
+            return f"{agent or 'The agent'} could not start: {reason.rstrip('.')}."
         return f'Agent exited with code {exit_code}.'
     if expected_edit and not successful_edits:
         return 'Agent finished without completing a Blender edit.'

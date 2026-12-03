@@ -1309,7 +1309,10 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             'exec', *agent_permissions.codex_automatic_review_args(), '--cd', str(workdir),
             *(['resume', resume_id] if resume_id else []), '--json',
             *( ['--image', *image_paths] if image_paths else [] ),
-            *( ['--skip-git-repo-check'] if workdir == root or root in workdir.parents else [] ),
+            # A saved scene's folder is rarely a Git repository, and Codex refuses to start
+            # outside one ("Not inside a trusted directory") unless told that this is fine.
+            # BlendRelay edits the scene through MCP and keeps its own checkpoints.
+            '--skip-git-repo-check',
             *( ['--model', model] if model else [] ),
             '--output-last-message', str(final_path),
             '-',  # Read prompt from stdin, including potentially large mesh selections.
