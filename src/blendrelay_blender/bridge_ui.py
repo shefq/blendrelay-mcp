@@ -22,7 +22,7 @@ from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
 STATE=dict(connection=None,online=False,instance=uuid.uuid4().hex,status='Disconnected',last_poll=0,versions=[],ack=None,root=None,
            codex_process=None,codex_output=None,codex_log=None,codex_started=0,
            agent_process=None,agent_output=None,agent_log=None,agent_backend='CODEX',agent_model='',agent_started=0,
-           active_agent_run_id=None,agent_job_errors=[],agent_expected_edit=False,agent_successful_edits=0,workspace_id=None,
+           active_agent_run_id=None,agent_job_errors=[],agent_recovered_errors=0,agent_expected_edit=False,agent_successful_edits=0,workspace_id=None,
            agent_verify_after=False,agent_is_verification=False,agent_original_request='')
 
 
@@ -1081,6 +1081,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     process = None
     STATE['active_agent_run_id']=run_id
     STATE['agent_job_errors']=[]
+    STATE['agent_recovered_errors']=0
     STATE['agent_expected_edit']=task_mode in ('BUILD','EDIT') and not verification_pass
     STATE['agent_successful_edits']=0
     STATE['agent_verify_after']=bool(auto_verify and visual and task_mode=='BUILD' and not verification_pass)
@@ -1156,10 +1157,12 @@ def check_agent():
     )
     verify_after=bool(failure is None and STATE.get('agent_verify_after') and STATE.get('agent_successful_edits',0))
     original_request=STATE.get('agent_original_request','')
+    recovered=STATE.get('agent_recovered_errors',0)
     STATE['agent_process'] = None
     STATE['codex_process'] = None
     STATE['active_agent_run_id'] = None
     STATE['agent_job_errors'] = []
+    STATE['agent_recovered_errors'] = 0
     STATE['agent_expected_edit'] = False
     STATE['agent_successful_edits'] = 0
     STATE['agent_verify_after'] = False
@@ -1196,6 +1199,9 @@ def check_agent():
             message = clean_lines[-1] if clean_lines else 'Completed'
         STATE['status'] = f'{agent_name} finished' + (f': {message[:200]}' if message else '')
         print(f"\n[BlendRelay] {agent_name} task finished successfully (code 0).", flush=True)
+        if recovered:
+            print(f"[BlendRelay] The agent recovered from {recovered} failed Blender "
+                  f"job{'s' if recovered != 1 else ''}; a later edit succeeded.", flush=True)
         try:
             root = STATE.get('root') or default_root()
             user_prompt = getattr(bpy.context.scene, 'blendrelay_codex_prompt', '').strip() or 'AI edit'
@@ -1243,24 +1249,18 @@ def received(response):
         try:
             result = general.run(STATE['root'], job)
             error = result.get('error') if isinstance(result, dict) and result.get('failed') else None
+            if STATE.get('active_agent_run_id'):
+                agent_permissions.record_job_outcome(STATE, action, op_id, error)
             if error:
-                if STATE.get('active_agent_run_id'):
-                    STATE.setdefault('agent_job_errors', []).append(
-                        {'action': action, 'operation_id': op_id, 'error': error}
-                    )
                 print(f"[BlendRelay Bridge] ❌ Job '{action}' failed: {error}", flush=True)
             else:
-                if STATE.get('active_agent_run_id') and action in ('execute','execute_code','build_batch','mesh_edit','restore','asset_import'):
-                    STATE['agent_successful_edits'] = STATE.get('agent_successful_edits', 0) + 1
                 summary = str(result)[:120] if result else 'Done'
                 print(f"[BlendRelay Bridge] ✔ Job '{action}' completed: {summary}", flush=True)
         except Exception as e:
             result = None
             error = str(e)
             if STATE.get('active_agent_run_id'):
-                STATE.setdefault('agent_job_errors', []).append(
-                    {'action': action, 'operation_id': op_id, 'error': error}
-                )
+                agent_permissions.record_job_outcome(STATE, action, op_id, error)
             print(f"[BlendRelay Bridge] ❌ Exception in job '{action}': {e}", flush=True)
         if IMAGE_PATHS_FEATURE not in STATE.get('runtime_features', ()):
             result = inline_images(result)  # older runtime/gateway reads embedded images only

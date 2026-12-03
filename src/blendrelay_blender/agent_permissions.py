@@ -142,8 +142,35 @@ def ensure_antigravity_mcp_permission(path=None):
     return True, path
 
 
+EDIT_ACTIONS = frozenset({'execute', 'execute_code', 'build_batch', 'mesh_edit', 'restore', 'asset_import'})
+
+
+def record_job_outcome(state, action, operation_id, error=None):
+    """Track one Blender job of the running agent task in `state`.
+
+    A failed job stays in `agent_job_errors` until a later edit succeeds. An agent
+    that hits an error and then fixes it (for example a typo in its generated
+    Python) has recovered, so only errors after the last successful edit fail the
+    run; recovered errors are counted in `agent_recovered_errors`.
+    """
+    if error:
+        state.setdefault('agent_job_errors', []).append(
+            {'action': action, 'operation_id': operation_id, 'error': error}
+        )
+    elif action in EDIT_ACTIONS:
+        state['agent_successful_edits'] = state.get('agent_successful_edits', 0) + 1
+        pending = state.get('agent_job_errors') or []
+        if pending:
+            state['agent_recovered_errors'] = state.get('agent_recovered_errors', 0) + len(pending)
+            state['agent_job_errors'] = []
+
+
 def agent_failure(exit_code, message='', log_text='', blender_errors=(), expected_edit=False, successful_edits=0):
-    """Return a failure reason when a CLI incorrectly exits zero."""
+    """Return a failure reason when a CLI incorrectly exits zero.
+
+    `blender_errors` are the errors not recovered by a later successful edit
+    (see record_job_outcome).
+    """
     if blender_errors:
         latest = blender_errors[-1]
         action = latest.get('action', 'operation') if isinstance(latest, dict) else 'operation'
