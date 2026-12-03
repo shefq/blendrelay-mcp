@@ -7,7 +7,43 @@ from blendrelay_blender.agent_permissions import (
     BLENDRELAY_MCP_RULE, agent_failure, antigravity_mcp_is_allowed, codex_automatic_review_args,
     ensure_antigravity_mcp_permission,
     ensure_antigravity_mcp_server,
+    record_job_outcome,
 )
+
+
+def run_jobs(*jobs):
+    """Replay (action, error) Blender jobs of one agent run; return the run's failure."""
+    state = {}
+    for index, (action, error) in enumerate(jobs):
+        record_job_outcome(state, action, f'op-{index}', error)
+    failure = agent_failure(0, blender_errors=state.get('agent_job_errors', ()), expected_edit=True,
+                            successful_edits=state.get('agent_successful_edits', 0))
+    return failure, state
+
+
+class RecoveredJobErrorTests(unittest.TestCase):
+    SYNTAX = "Traceback\nSyntaxError: 'return' outside function"
+
+    def test_error_fixed_by_a_later_edit_is_recovered(self):
+        failure, state = run_jobs(('inspect', None), ('execute', self.SYNTAX), ('execute', None))
+        self.assertIsNone(failure)
+        self.assertEqual(state['agent_recovered_errors'], 1)
+        self.assertEqual(state['agent_successful_edits'], 1)
+
+    def test_error_after_the_last_edit_still_fails(self):
+        failure, state = run_jobs(('execute', None), ('build_batch', 'Traceback\nValueError: bad op'))
+        self.assertEqual(failure, 'Blender build_batch failed: ValueError: bad op')
+        self.assertNotIn('agent_recovered_errors', state)
+
+    def test_inspection_after_an_error_is_not_a_recovery(self):
+        failure, _ = run_jobs(('execute', self.SYNTAX), ('inspect', None), ('screenshot', None))
+        self.assertIn('SyntaxError', failure)
+
+    def test_only_errors_after_the_last_edit_are_reported(self):
+        failure, state = run_jobs(('execute', self.SYNTAX), ('mesh_edit', None), ('execute', 'Traceback\nKeyError: x'))
+        self.assertEqual(failure, 'Blender execute failed: KeyError: x')
+        self.assertEqual(state['agent_recovered_errors'], 1)
+        self.assertEqual(len(state['agent_job_errors']), 1)
 
 
 class AgentPermissionTests(unittest.TestCase):
