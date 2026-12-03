@@ -14,7 +14,7 @@ import bpy
 from mathutils import Vector
 from bpy.props import BoolProperty, StringProperty, EnumProperty, IntProperty, FloatProperty, CollectionProperty
 from .client import Connection,default_root
-from . import edit_context, workflow, run_metrics, conversation, agent_permissions
+from . import edit_context, workflow, run_metrics, conversation, agent_permissions, agent_process
 from . import general, sketch, viewport_hud, target_region
 from . import asset_ui, claude_model_discovery, hud_preferences, agent_preferences
 from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
@@ -796,6 +796,8 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
         with open(log_path, 'w', encoding='utf-8') as log_file:
             for line in iter(process.stdout.readline, ''):
                 identifier = conversation.event_id(line)
+                if identifier and not getattr(process, 'agent_session_id', ''):
+                    process.agent_session_id = identifier  # Lets Cancel interrupt an OpenCode session.
                 if identifier and conversation_path:
                     try:
                         conversation.save(conversation_path, backend, identifier)
@@ -916,6 +918,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                 f'OpenCode CLI not found at: {exe_str}. Install OpenCode, sign in, '
                 'then set its executable path in BlendRelay Settings.'
             )
+        executable = agent_process.resolve_npm_shim(executable)
         model = selected_model(context.scene, agent)
         if not agent_permissions.opencode_mcp_is_registered():
             print('[BlendRelay] OpenCode cannot see the BlendRelay MCP server yet. Register it once with: '
@@ -1196,7 +1199,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             encoding='utf-8',
             errors='replace',
             bufsize=1,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            **agent_process.popen_options(),
         )
 
     stdin_content = full_instructions if use_stdin else None
@@ -1219,6 +1222,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                 filepath=bpy.data.filepath,selection=[o.name for o in context.selected_objects],
                 **asset_ui.poll_fields(context.scene)),received)
         process = _try_launch(args, stdin_text=stdin_content)
+        process.agent_executable = str(executable)
+        process.agent_session_id = resume_id or ''
         # If piping via stdin, write the content and close stdin so the process
         # knows there's no more input — do this in a background thread to avoid
         # blocking the main thread while the process reads.
@@ -1424,6 +1429,9 @@ def timer():
                           filepath=bpy.data.filepath,selection=[o.name for o in bpy.context.selected_objects],**asset_ui.poll_fields(bpy.context.scene)),received)
         except Exception as e:
             c.close();STATE['connection']=None;STATE['status']=str(e);set_online(False);redraw()
+            # Wait the normal retry delay. ensure_connected leaves last_poll at 0, so a
+            # runtime that answers every poll with an error was retried every tick.
+            STATE['last_poll']=time.monotonic()
     else:
         if time.monotonic() - STATE['last_poll'] > 3.0:
             STATE['last_poll'] = time.monotonic()
@@ -1531,11 +1539,19 @@ class BR_OT_CancelAgent(bpy.types.Operator):
         proc = STATE.get('agent_process') or STATE.get('codex_process')
         if proc:
             try:
-                proc.terminate()
-            except Exception:
-                pass
+                # The whole process tree: an npm .cmd shim would otherwise leave the agent running.
+                agent_process.cancel(
+                    proc, backend=STATE.get('agent_backend', ''),
+                    session_id=getattr(proc, 'agent_session_id', ''),
+                    executable=getattr(proc, 'agent_executable', ''),
+                )
+            except Exception as error:
+                print(f'[BlendRelay] Could not stop the agent process: {error}', flush=True)
             STATE['agent_process'] = None
             STATE['codex_process'] = None
+            STATE['active_agent_run_id'] = None
+            STATE['agent_job_errors'] = []
+            STATE['agent_verify_after'] = False
             STATE['status'] = 'Task cancelled by user'
             print("\n[BlendRelay] 🛑 Task cancelled by user.\n" + "=" * 60 + "\n", flush=True)
             redraw()

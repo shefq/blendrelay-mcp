@@ -25,6 +25,17 @@ class GeneralBridgeTests(unittest.TestCase):
         self.assertEqual(self.service.dispatch('blender.submit',args)['result'],{'objects':1})
         with self.assertRaises(DomainError):self.service.dispatch('blender.submit',{**args,'action':'restore'})
 
+    def test_unreadable_files_in_the_job_folder_do_not_break_polls(self):
+        # Seen when an agent wrote its own (half-finished) job files into the folder.
+        jobs=self.service.bridge_dir
+        (jobs/'broken.json').write_text('{"operation_id": "x", "instance_id": "test", "action": "exe')
+        (jobs/'no-status.json').write_text('{"operation_id": "y", "instance_id": "test", "action": "execute"}')
+        (jobs/'list.json').write_text('[1, 2]')
+        self.assertIsNone(self.service.dispatch('blender.poll',{'instance_id':'test'})['command'])
+        job=self.service.dispatch('blender.submit',dict(operation_id='after-junk',action='inspect'))
+        self.assertEqual(job['status'],'queued')
+        self.assertEqual(self.service.dispatch('blender.poll',{'instance_id':'test'})['command']['operation_id'],'after-junk')
+
     def test_restart_never_replays_uncertain_edit(self):
         self.service.dispatch('blender.submit',dict(operation_id='uncertain',action='execute'))
         self.service.dispatch('blender.poll',{'instance_id':'test'})

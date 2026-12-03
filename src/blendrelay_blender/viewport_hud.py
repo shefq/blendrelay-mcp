@@ -633,7 +633,8 @@ def draw_viewport_hud():
         pulse = 0.5 + 0.5 * math.sin(time.monotonic() * 5.0)
         _draw_circle(status_x, status_y, 4.5 * scale, (0.85 + 0.15 * pulse, 0.25, 0.35, 1.0))
         _draw_text("RUNNING TASK...", status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.95, 0.45, 0.45, 1.0))
-    elif bridge_ui.STATE.get('connection'):
+    elif bridge_ui.STATE.get('connection') and bridge_ui.STATE.get('online'):
+        # `online` means the runtime answered; a reconnect attempt alone is not READY.
         _draw_circle(status_x, status_y, 4.0 * scale, (0.1, 0.9, 0.45, 1.0))
         _draw_text("READY", status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.4, 0.9, 0.6, 1.0))
     else:

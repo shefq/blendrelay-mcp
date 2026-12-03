@@ -23,17 +23,27 @@ class Bridge:
     def _cleanup_jobs(self, mark_uncertain=False):
         """Expire old receipts and make restart-uncertain edits explicit."""
         cutoff = time.time() - 24 * 60 * 60
-        for path in self.bridge_dir.glob('*.json'):
-            try:
-                job = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
+        for path, job in list(self._jobs()):
             if job.get('status') in TERMINAL_STATUSES and job.get('created_at', 0) < cutoff:
                 path.unlink()
                 continue
             if mark_uncertain and job.get('status') in ('queued', 'running'):
                 job.update(status='interrupted', error='Runtime restarted. Inspect the scene and versions before submitting a new operation; this operation will not be replayed.')
                 self._write_job(job)
+
+    def _jobs(self):
+        """Yield (path, job) for every readable job receipt.
+
+        A file another program left in the folder (half-written, not JSON, or not a
+        job) is skipped, so it cannot break every Blender poll and job submission.
+        """
+        for path in self.bridge_dir.glob('*.json'):
+            try:
+                job = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(job, dict) and isinstance(job.get('instance_id'), str) and isinstance(job.get('status'), str):
+                yield path, job
 
     def _write_job(self, job):
         path = self.bridge_dir / (job['operation_id'] + '.json')
@@ -90,8 +100,7 @@ class Bridge:
                                                  job_polls=previous.get('job_polls', 0) if same_run else 0,
                                                  poll_counts=previous.get('poll_counts', {}) if same_run else {})
         # A dispatched job is never automatically executed twice.
-        for path in sorted(self.bridge_dir.glob('*.json'), key=lambda p: p.stat().st_mtime_ns):
-            job = json.loads(path.read_text())
+        for path, job in sorted(self._jobs(), key=lambda item: item[0].stat().st_mtime_ns):
             if job['instance_id'] == instance_id and job['status'] == 'queued':
                 job['status'] = 'running'
                 self._write_job(job)
@@ -166,13 +175,13 @@ class Bridge:
             if not candidates:
                 candidates = [key for key in self.blender_sessions if any(
                     job.get('instance_id') == key and job.get('status') == 'running' and time.time() - job.get('created_at', 0) < BUSY_SESSION_SECONDS
-                    for job in (json.loads(path.read_text()) for path in self.bridge_dir.glob('*.json')))]
+                    for _, job in self._jobs())]
             if len(candidates) != 1:
                 raise DomainError('SELECT_INSTANCE', 'Connect Blender; if several instances are open, specify instance_id')
             instance_id = candidates[0]
         live = any(s['instance_id'] == instance_id for s in sessions)
         busy = any(job.get('instance_id') == instance_id and job.get('status') == 'running' and time.time() - job.get('created_at', 0) < BUSY_SESSION_SECONDS
-                 for job in (json.loads(path.read_text()) for path in self.bridge_dir.glob('*.json')))
+                 for _, job in self._jobs())
         if not live and not busy:
             raise DomainError('BLENDER_OFFLINE', 'Reconnect the BlendRelay panel')
         session = self.blender_sessions[instance_id]
