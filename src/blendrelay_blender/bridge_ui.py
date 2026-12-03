@@ -15,7 +15,7 @@ from mathutils import Vector
 from bpy.props import BoolProperty, StringProperty, EnumProperty, IntProperty, FloatProperty, CollectionProperty
 from .client import Connection,default_root
 from . import edit_context, workflow, run_metrics, conversation, agent_permissions, agent_process
-from . import general, sketch, viewport_hud, target_region
+from . import general, sketch, viewport_hud, target_region, ai_editor, ai_workspace
 from . import asset_ui, claude_model_discovery, hud_preferences, agent_preferences
 from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
 
@@ -30,6 +30,22 @@ def redraw():
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
             if area.type=='VIEW_3D':area.tag_redraw()
+    ai_editor.tag_redraw()
+
+
+def feed(text, kind='info', images=None):
+    """Show agent progress in the BlendRelay chat (any thread); `images` are picture files."""
+    ai_editor.add_activity(text, kind, images)
+
+
+def result_image_paths(result):
+    """The picture files a capture job wrote, in order, to show in the chat."""
+    if not isinstance(result, dict):
+        return []
+    found = [result.get('image_path') or result.get('path')]
+    found += [view.get('image_path') for view in result.get('views') or () if isinstance(view, dict)]
+    found += [image.get('path') for image in result.get('images') or () if isinstance(image, dict)]
+    return [value for value in dict.fromkeys(found) if isinstance(value, str) and Path(value).is_file()]
 
 
 def disable_windows_quickedit():
@@ -501,15 +517,145 @@ def set_reference_images(scene, paths):
     return unique
 
 
+def detach_sent_references(scene):
+    """A chat message took its attached images along: empty the composer for the next one.
+
+    The images stay with this turn, so the automatic check after the run still sees them.
+    """
+    sent = reference_images(scene)
+    STATE['turn_references'] = sent
+    if sent:
+        set_reference_images(scene, [])
+        redraw()
+    return sent
+
+
 def add_reference_images(context, paths):
     current = reference_images(context.scene)
     combined = set_reference_images(context.scene, [*current, *paths])
     added = len(combined) - len(current)
     from . import viewport_hud
-    viewport_hud.HUD_STATE['flash_msg'] = f'Attached {added} image(s) · {len(combined)} total'
+    if added == 1:
+        message = 'Attached ' + Path(combined[-1]).name
+    elif added:
+        message = f'Attached {added} images'
+    elif any(Path(str(value)).suffix.lower() in SUPPORTED_REFERENCE_IMAGE_SUFFIXES for value in paths):
+        message = 'Already attached'
+    else:
+        message = 'That file type cannot be attached'
+    viewport_hud.HUD_STATE['flash_msg'] = message
     viewport_hud.HUD_STATE['flash_time'] = time.monotonic()
     redraw()
     return added, combined
+
+
+PASTED_KEEP = 60  # Pasted images kept in the data folder; the oldest are deleted beyond this.
+
+
+def read_clipboard_image(window, folder, keep=()):
+    """Save the image on the system clipboard as a PNG in `folder`; return its path, or None.
+
+    Blender reads a clipboard image only inside an Image Editor, so one area of the window
+    becomes one for an instant and is put back before anything is drawn. Call this from a
+    timer, never while an event is being handled: the area's regions are rebuilt.
+    """
+    screen = window.screen
+    areas = list(screen.areas)
+    if not areas:
+        return None
+    area = (next((item for item in areas if item.type == 'IMAGE_EDITOR'), None)
+            or min((item for item in areas if item.type != 'VIEW_3D'),
+                   key=lambda item: item.width * item.height, default=None)
+            or areas[0])
+    previous = area.ui_type
+    before = {image.name for image in bpy.data.images}
+    space = target = None
+    try:
+        if area.type != 'IMAGE_EDITOR':
+            with bpy.context.temp_override(window=window, screen=screen, area=area):
+                area.type = 'IMAGE_EDITOR'
+        space = area.spaces.active
+        shown, pinned = space.image, space.use_image_pin
+        region = next((item for item in area.regions if item.type == 'WINDOW'), None)
+        with bpy.context.temp_override(window=window, screen=screen, area=area, region=region):
+            if bpy.ops.image.clipboard_paste.poll():
+                bpy.ops.image.clipboard_paste()
+        pasted = [image for image in bpy.data.images if image.name not in before]
+        if pasted and pasted[0].size[0] and pasted[0].size[1]:
+            folder = Path(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            target = folder / f'pasted-{stamp}.png'
+            count = 1
+            while target.exists():
+                count += 1
+                target = folder / f'pasted-{stamp}-{count}.png'
+            pasted[0].file_format = 'PNG'
+            pasted[0].save(filepath=str(target), save_copy=True)
+            if not target.is_file():
+                target = None
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        target = None
+    finally:
+        try:
+            if space is not None:
+                space.image = shown
+                space.use_image_pin = pinned
+            for image in [image for image in bpy.data.images if image.name not in before]:
+                bpy.data.images.remove(image)
+            if area.ui_type != previous:
+                with bpy.context.temp_override(window=window, screen=screen, area=area):
+                    area.ui_type = previous
+        except (AttributeError, ReferenceError, RuntimeError, TypeError, UnboundLocalError):
+            pass
+    if target:
+        kept = {str(Path(str(value)).resolve()) for value in keep} | {str(target.resolve())}
+        old = sorted(target.parent.glob('pasted-*.png'), key=lambda item: item.stat().st_mtime, reverse=True)
+        for stale in old[PASTED_KEEP:]:
+            if str(stale.resolve()) not in kept:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+    return target
+
+
+def paste_clipboard_image(window=None):
+    """Attach the image on the clipboard (a screenshot, a copied picture) to the next message."""
+    manager = bpy.context.window_manager
+    window = window or bpy.context.window or (manager.windows[0] if manager.windows else None)
+    if window is None:
+        return False
+    scene = window.scene
+    data = Path(STATE['root'] or getattr(scene, 'blendrelay_runtime_dir', '') or default_root())
+    path = read_clipboard_image(window, data / 'pasted_images',
+                                keep=[*reference_images(scene), *STATE.get('turn_references', [])])
+    if path is None:
+        message = 'No image on the clipboard'
+    else:
+        with bpy.context.temp_override(window=window):
+            added, _ = add_reference_images(bpy.context, [path])
+        message = 'Pasted image attached' if added else 'Could not attach the pasted image'
+    viewport_hud.HUD_STATE['flash_msg'] = message
+    viewport_hud.HUD_STATE['flash_time'] = time.monotonic()
+    redraw()
+    return path is not None
+
+
+def request_clipboard_image(context=None):
+    """Attach the clipboard's image a moment from now, once the current event is over."""
+    if STATE.get('paste_pending'):
+        return
+    STATE['paste_pending'] = True
+    pointer = context.window.as_pointer() if context and getattr(context, 'window', None) else 0
+
+    def run():
+        STATE['paste_pending'] = False
+        windows = bpy.context.window_manager.windows
+        paste_clipboard_image(next((item for item in windows if item.as_pointer() == pointer), None))
+        return None
+
+    bpy.app.timers.register(run, first_interval=0.0)
 
 
 def capture_selection_views(root, run_id, selected_objects, angles=(35.0, 155.0, 275.0), max_dimension=384):
@@ -643,8 +789,10 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                 message = item.get('text', '')
                 collected_text.append(message + '\n')
                 print(message, flush=True)
+                feed(message, 'text')
             elif event.get('type') in ('error', 'turn.failed'):
                 print('[Codex] ' + str(event.get('message', event.get('error', event))), flush=True)
+                feed(str(event.get('message', event.get('error', event))), 'error')
             return
         except ValueError:
             pass
@@ -658,6 +806,7 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                 text = part.get('text', '')
                 if text:
                     print(text, flush=True)
+                    feed(text, 'text')
                     # The newest text part is the final assistant answer; earlier
                     # text parts were progress notes from previous steps.
                     collected_text[:] = [text]
@@ -667,8 +816,10 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                 status = state.get('status', '')
                 if status == 'completed':
                     print(f"\n[OpenCode] Tool: {tool}({format_tool_params(state.get('input', {}))})", flush=True)
+                    feed(tool, 'tool')
                 elif status == 'error':
                     print(f"\n[OpenCode] Tool failed: {tool}", flush=True)
+                    feed(tool, 'tool_error')
             elif event_type == 'step_finish':
                 if part.get('reason') == 'stop':
                     tokens = part.get('tokens', {}) if isinstance(part.get('tokens'), dict) else {}
@@ -676,10 +827,12 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                     cost = part.get('cost')
                     cost_text = f' · ${cost:.4f}' if isinstance(cost, (int, float)) else ''
                     print(f"\n[OpenCode] Finished ({total:,} new tokens{cost_text})", flush=True)
+                    feed(f'{total:,} new tokens{cost_text}', 'usage')
             elif event_type == 'error':
                 error = data.get('error', {})
                 message = error.get('message') if isinstance(error, dict) else error
                 print(f"\n[OpenCode] ❌ {message}", flush=True)
+                feed(message, 'error')
             return
         except (ValueError, TypeError):
             pass
@@ -705,6 +858,7 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                     if state == 'ACTIVE':
                         p_str = format_tool_params(params)
                         print(f"\n[{agent_name}] 🔧 Tool Call: {tool_name}({p_str})", flush=True)
+                        feed(tool_name, 'tool')
                     elif state == 'DONE':
                         dur = step.get('duration_seconds', 0)
                         out = info.get('output', '')
@@ -724,6 +878,7 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                 elif stype == 'error_message':
                     err_msg = step.get('error_message', '') or step.get('message', '') or str(step)
                     print(f"\n[{agent_name}] ❌ Error: {err_msg[:300]}", flush=True)
+                    feed(err_msg[:300], 'error')
                     return
                 elif stype == 'system_message':
                     return
@@ -737,8 +892,12 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                 err_detail = res.get('error', '') or res.get('error_message', '')
                 if err_detail:
                     print(f"\n[{agent_name}] ❌ Task failed ({status} in {dur:.1f}s): {str(err_detail)[:300]}", flush=True)
+                    feed(f'Task failed: {str(err_detail)[:300]}', 'error')
                 else:
                     print(f"\n[{agent_name}] ✨ Finished ({status} in {dur:.1f}s{tok_str})", flush=True)
+                    if collected_text:
+                        feed(''.join(collected_text), 'text')
+                    feed(f'{tokens:,} tokens' if tokens else '', 'usage')
                 return
         except Exception:
             pass
@@ -756,6 +915,7 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                     block = event.get('content_block', {})
                     if block.get('type') == 'tool_use':
                         print(f"\n[Claude] Tool Call: {block.get('name', 'tool')}", flush=True)
+                        feed(block.get('name', 'tool'), 'tool')
                 elif event.get('type') == 'content_block_delta':
                     delta = event.get('delta', {})
                     if delta.get('type') == 'text_delta':
@@ -774,6 +934,8 @@ def log_agent_stream(line, agent_name, log_file, collected_text):
                 # progress notes from earlier turns, glued together without breaks.
                 if data.get('result'):
                     collected_text[:] = [str(data['result'])]
+                    feed(str(data['result']), 'text')
+                feed(cost_text.strip(' ·'), 'usage')
                 return
             return
         except (ValueError, TypeError):
@@ -1259,6 +1421,14 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         codex_log=log_path,
     )
     STATE['status'] = f'{agent_name} ({model}) is working on the Blender prompt…'
+    if not verification_pass:
+        STATE['turn_references'] = []  # Set again by the chat when it takes the images out of its composer.
+    if verification_pass:
+        feed('Checking the result and fixing anything that looks off', 'status')
+    elif prompt_override:
+        feed('Verify the scene against my request and fix what is off', 'user', reference_images(context.scene))
+    else:
+        feed(prompt, 'user', reference_images(context.scene))
     redraw()
 
 
@@ -1306,14 +1476,21 @@ def check_agent():
             if not views:
                 shot=general.screenshot(root,max_dimension=1024 if quality=='MAXIMUM' else 768)
                 views=[shot['path']] if shot.get('path') else []
-            if views:add_reference_images(bpy.context,[Path(path) for path in views])
+            # The check sees the message's own images and the fresh views; the views do not
+            # stay attached afterwards, and neither do images the chat already sent.
+            kept=reference_images(bpy.context.scene)
+            set_reference_images(bpy.context.scene,[*STATE.get('turn_references',[]),*kept,*views])
+            feed('', 'image', views)
             verify_prompt=(f'FINAL VISUAL AUDIT AND REPAIR. Original user goal: {original_request}\n'
                 f'{len(views)} fresh Blender overview images are attached. Inspect the actual result for missing requested elements, '
                 'weak composition, unfinished background, simplistic geometry, poor material variation, lighting, scale, '
                 'floating objects, intersections and camera framing. Use BlendRelay to make every useful correction. '
                 'Capture a final viewport image after corrections. If it is already strong, preserve it and report that.')
             print('[BlendRelay] Starting automatic visual audit and repair pass.',flush=True)
-            start_agent(bpy.context,prompt_override=verify_prompt,verification_pass=True)
+            try:
+                start_agent(bpy.context,prompt_override=verify_prompt,verification_pass=True)
+            finally:
+                set_reference_images(bpy.context.scene,kept)
             return
         except Exception as verify_error:
             failure=f'Automatic visual verification could not start: {verify_error}'
@@ -1326,13 +1503,17 @@ def check_agent():
             ]
             message = clean_lines[-1] if clean_lines else 'Completed'
         STATE['status'] = f'{agent_name} finished' + (f': {message[:200]}' if message else '')
+        feed(message, 'final')
+        feed('', 'end')
         print(f"\n[BlendRelay] {agent_name} task finished successfully (code 0).", flush=True)
         if recovered:
             print(f"[BlendRelay] The agent recovered from {recovered} failed Blender "
                   f"job{'s' if recovered != 1 else ''}; a later edit succeeded.", flush=True)
         try:
             root = STATE.get('root') or default_root()
-            user_prompt = getattr(bpy.context.scene, 'blendrelay_codex_prompt', '').strip() or 'AI edit'
+            # The chat clears its prompt box after sending, so prefer the stored request.
+            user_prompt = (original_request.strip() or
+                           getattr(bpy.context.scene, 'blendrelay_codex_prompt', '').strip() or 'AI edit')
             cp_entry = general.checkpoint(root, f"AI: {user_prompt[:80]}")
             print(f"[BlendRelay] 💾 Checkpoint saved for completed task (version: {cp_entry['version_id'][:8]}).", flush=True)
         except Exception as cp_err:
@@ -1340,6 +1521,8 @@ def check_agent():
     else:
         log_name = Path(log_path).name if log_path else 'log'
         STATE['status'] = f'{failure} Open log: {log_name}'
+        feed(f'{failure} Log: {log_name}', 'error')
+        feed('', 'failed')
         print(f"\n[BlendRelay] ❌ {failure} Log: {log_path}", flush=True)
     print("=" * 60 + "\n", flush=True)
     refresh_versions()
@@ -1377,6 +1560,8 @@ def received(response):
         try:
             result = general.run(STATE['root'], job)
             error = result.get('error') if isinstance(result, dict) and result.get('failed') else None
+            if not error and action in ('screenshot', 'capture_focused_view'):
+                feed('', 'image', result_image_paths(result))  # What the agent just looked at.
             if STATE.get('active_agent_run_id'):
                 agent_permissions.record_job_outcome(STATE, action, op_id, error)
             if error:
@@ -1553,6 +1738,7 @@ class BR_OT_CancelAgent(bpy.types.Operator):
             STATE['agent_job_errors'] = []
             STATE['agent_verify_after'] = False
             STATE['status'] = 'Task cancelled by user'
+            feed('', 'stopped')
             print("\n[BlendRelay] 🛑 Task cancelled by user.\n" + "=" * 60 + "\n", flush=True)
             redraw()
         return {'FINISHED'}
@@ -1570,20 +1756,37 @@ class BR_OT_RefreshModels(bpy.types.Operator):
 
 class BR_OT_AttachReferenceImage(bpy.types.Operator):
     bl_idname = 'blendrelay.attach_reference_image'
-    bl_label = 'Attach Reference Image'
-    bl_description = 'Attach an image file to guide the BlendRelay AI prompt'
+    # Blender shows this label next to the cursor while image files are dragged over it.
+    bl_label = 'Attach to BlendRelay'
+    bl_description = 'Attach image files to your next BlendRelay message'
 
-    filepath: StringProperty(subtype='FILE_PATH')
+    # Filled in by Blender when files are dropped; several files arrive in `files`.
+    directory: StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE', 'HIDDEN'})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'SKIP_SAVE', 'HIDDEN'})
+    filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
 
     def execute(self, context):
-        if not self.filepath:
+        if self.directory and len(self.files):
+            dropped = [Path(self.directory) / item.name for item in self.files if item.name]
+        else:
+            dropped = [Path(bpy.path.abspath(self.filepath))] if self.filepath else []
+        found = [item for item in dropped if item.is_file()]
+        if not found:
+            self.report({'WARNING'}, 'No image file to attach')
             return {'CANCELLED'}
-        p = Path(bpy.path.abspath(self.filepath))
-        if not p.is_file():
-            self.report({'WARNING'}, f'File not found: {p}')
-            return {'CANCELLED'}
-        added, all_paths = add_reference_images(context, [p])
+        added, all_paths = add_reference_images(context, found)
+        ai_editor.focus_prompt(context)  # Dropped on the chat: carry on typing the message.
         self.report({'INFO'}, f'Attached {added} image(s); {len(all_paths)} total')
+        return {'FINISHED'}
+
+
+class BR_OT_PasteReferenceImage(bpy.types.Operator):
+    bl_idname = 'blendrelay.paste_reference_image'
+    bl_label = 'Paste Image'
+    bl_description = 'Attach the image on the clipboard, such as a screenshot, to your next BlendRelay message'
+
+    def execute(self, context):
+        request_clipboard_image(context)
         return {'FINISHED'}
 
 
@@ -1648,11 +1851,12 @@ if hasattr(bpy.types, 'FileHandler'):
         bl_idname = 'BR_FH_ImageDrop'
         bl_label = 'BlendRelay AI Reference Images'
         bl_import_operator = 'blendrelay.attach_reference_image'
-        bl_file_extensions = '.png;.jpg;.jpeg;.webp;.bmp'
+        bl_file_extensions = '.png;.jpg;.jpeg;.webp;.bmp;.tif;.tiff'
 
         @classmethod
         def poll_drop(cls, context):
-            return bool(context.area and context.area.type == 'VIEW_3D')
+            area = context.area
+            return bool(area and (area.type == 'VIEW_3D' or ai_editor.is_ai_area(area)))
 else:
     BR_FH_ImageDrop = None
 
@@ -1856,7 +2060,6 @@ class BR_OT_ToggleViewportHUD(bpy.types.Operator):
         if context.scene.blendrelay_show_viewport_hud:
             viewport_hud.ensure_hud_modal()
         else:
-            viewport_hud.HUD_STATE['modal_active'] = False
             viewport_hud.HUD_STATE['typing'] = False
         for area in context.screen.areas:
             if area.type == 'VIEW_3D':
@@ -1902,6 +2105,7 @@ class BR_PT_Main(bpy.types.Panel):
             icon='WINDOW',
             depress=getattr(scene, 'blendrelay_show_viewport_hud', False),
         )
+        header_row.operator('blendrelay.open_workspace', text='', icon='WORKSPACE')
         try:
             from .version import VERSION as addon_version
         except Exception:
@@ -1971,6 +2175,7 @@ class BR_PT_Main(bpy.types.Panel):
             i_head = layout.row(align=True)
             i_head.label(text=f'References ({len(ref_images)})', icon='IMAGE_DATA')
             i_head.operator('blendrelay.browse_reference_image', text='Add', icon='ADD')
+            i_head.operator('blendrelay.paste_reference_image', text='', icon='PASTEDOWN')
             if ref_images:
                 i_head.operator('blendrelay.clear_reference_image', text='', icon='X', emboss=False)
                 img_box = layout.box()
@@ -2185,6 +2390,7 @@ CLASSES = (
     BR_OT_RefreshModels,
     BR_OT_AttachReferenceImage,
     BR_OT_BrowseReferenceImage,
+    BR_OT_PasteReferenceImage,
     BR_OT_ClearReferenceImage,
     BR_OT_RemoveReferenceImage,
     *( [BR_FH_ImageDrop] if BR_FH_ImageDrop else [] ),
@@ -2423,6 +2629,8 @@ def register():
     agent_preferences.register(prepare_model=ensure_model_item)
     sketch.register_overlay()
     viewport_hud.register_hud()
+    ai_editor.register()
+    ai_workspace.register()
     refresh_models_async()
     bpy.app.timers.register(timer, first_interval=.1, persistent=True)
 
@@ -2437,6 +2645,8 @@ def unregister():
         STATE['connection'].close()
     STATE['connection'] = None
     sketch.unregister_overlay()
+    ai_workspace.unregister()
+    ai_editor.unregister()
     viewport_hud.unregister_hud()
     props_to_del = [
         'blendrelay_task_mode',
