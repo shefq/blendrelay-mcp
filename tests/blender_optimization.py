@@ -7,6 +7,9 @@ from blendrelay_blender import bridge_ui as ui, mesh_tools, workflow, general
 ui.refresh_models_async = lambda: None
 ui.sketch.register_overlay = lambda: None
 ui.viewport_hud.register_hud = lambda: None
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from blender_isolation import isolate
+isolate()  # Never read or write the user's saved agent, models or HUD layout.
 ui.register()
 previous_prompt = bpy.context.scene.blendrelay_codex_prompt
 previous_backend = bpy.context.scene.blendrelay_agent_backend
