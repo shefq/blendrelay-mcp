@@ -1105,6 +1105,21 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
 
 # ── Registration & Lifecycle ────────────────────────────────────────────────
 
+@bpy.app.handlers.persistent
+def _after_file_load(*_):
+    """Opening a file ends the input operator and the caret timer without telling them.
+
+    Without this the HUD and the chat would still believe the operator runs, and ignore
+    every click and key until Blender restarts.
+    """
+    HUD_STATE['modal_active'] = False
+    HUD_STATE['typing'] = False
+    HUD_STATE['dragging'] = None
+    HUD_STATE['text_drag'] = None
+    if HUD_STATE['handler'] is not None and not bpy.app.timers.is_registered(_prompt_caret_tick):
+        bpy.app.timers.register(_prompt_caret_tick, first_interval=.4)
+
+
 def register_hud():
     """Register the viewport 2D draw handler."""
     if HUD_STATE['handler'] is None:
@@ -1113,9 +1128,13 @@ def register_hud():
         )
     if not bpy.app.timers.is_registered(_prompt_caret_tick):
         bpy.app.timers.register(_prompt_caret_tick, first_interval=.4)
+    if _after_file_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_after_file_load)
 
 
 def unregister_hud():
+    if _after_file_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_after_file_load)
     _prompt_pointer(bpy.context, False)
     HUD_STATE['text_drag'] = None
     HUD_STATE['text_region'] = None

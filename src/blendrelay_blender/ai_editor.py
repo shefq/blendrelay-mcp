@@ -8,13 +8,14 @@ the prompt, and chips that open Blender's own menus for the agent and model.
 Input is handled by the viewport HUD's modal operator, which calls handle_event.
 """
 import math
+from pathlib import Path
 import re
 import threading
 import time
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
-from . import chat_images
+from . import chat_images, chat_store, conversation, setup_check
 from . import viewport_hud as hud
 from .prompt_editor import wrap_lines
 
@@ -35,9 +36,10 @@ STATE = {
     'areas': set(),      # AI areas already seen by the timer
     'sidebars': set(),   # AI areas whose sidebar was open at the last tick
     'lightbox': None,    # {'paths', 'index', 'region'} while a picture is shown large
+    'history': None,     # what the History menu lists, read once when it opens
 }
 _items = []
-_turn = {'start': 0.0, 'usage': '', 'open': False}
+_turn = {'start': 0.0, 'usage': '', 'open': False, 'checkpoint': ''}
 _lock = threading.Lock()
 
 # A calm neutral dark theme with one accent, close to Blender's own greys.
@@ -83,7 +85,9 @@ def add_activity(text, kind='text', images=None):
 
     Kinds: user (with the image files sent along), text, final (the run's last answer;
     skipped when already shown), tool, tool_error, image (pictures the agent looked at,
-    in `images`), usage, status, error, and end / failed / stopped to close a turn.
+    in `images`), usage, status, error, checkpoint (the scene version saved before this
+    turn, which its Undo restores), end / failed / stopped to close a turn, and saved
+    (the scene version written after a finished turn, counted in the chat's disk use).
     """
     text = str(text or '').strip()
     paths = [str(path) for path in (images or ()) if path]
@@ -93,8 +97,17 @@ def add_activity(text, kind='text', images=None):
             if not text:
                 return
             _items.append(dict(kind='user', text=text, images=paths))
-            _turn.update(start=now, usage='', open=True)
+            _turn.update(start=now, usage='', open=True, checkpoint='')
             STATE['scroll'] = 0.0
+        elif kind == 'checkpoint':
+            if _turn['open']:
+                _turn['checkpoint'] = text
+        elif kind == 'saved':
+            # The checkpoint written after a finished run belongs to the turn that just closed.
+            footer = next((item for item in reversed(_items) if item['kind'] == 'footer'), None)
+            if footer is None or not text or _turn['open']:
+                return
+            footer['saved'] = text
         elif kind == 'image':
             if not _turn['open']:
                 return  # A capture for another MCP client, not for this conversation.
@@ -130,7 +143,7 @@ def add_activity(text, kind='text', images=None):
                      'stopped': f'Stopped after {took}'}[kind]
             if _turn['usage']:
                 label += ' · ' + _turn['usage']
-            _items.append(dict(kind='footer', text=label, state=kind))
+            _items.append(dict(kind='footer', text=label, state=kind, checkpoint=_turn['checkpoint']))
             _turn['open'] = False
         elif kind == 'error':
             if text:
@@ -139,21 +152,193 @@ def add_activity(text, kind='text', images=None):
             if text and not (_items and _items[-1]['kind'] == 'status' and _items[-1]['text'] == text):
                 _items.append(dict(kind='status', text=text))
         del _items[:-ITEM_LIMIT]
+        _chat.update(dirty=True, changed=now)
 
 
 def clear_activity():
     with _lock:
         _items.clear()
-        _turn.update(start=0.0, usage='', open=False)
+        _turn.update(start=0.0, usage='', open=False, checkpoint='')
     STATE['scroll'] = 0.0
     STATE['expanded'].clear()
     STATE['payload'].clear()
     STATE['lightbox'] = None
 
 
+def turns_after(version_id):
+    """How many later turns go too when the turn that started from this checkpoint is undone."""
+    with _lock:
+        live = [item for item in _items if item['kind'] == 'footer' and not item.get('undone')]
+    for index, item in enumerate(live):
+        if item.get('checkpoint') == version_id:
+            return len(live) - index - 1
+    return 0
+
+
+def mark_undone(version_id):
+    """The scene went back to this checkpoint: mark its turn, and every later one, as undone."""
+    with _lock:
+        found = False
+        for item in _items:
+            if item['kind'] == 'footer':
+                found = found or item.get('checkpoint') == version_id
+                if found:
+                    item['undone'] = True
+        if found:
+            _items.append(dict(kind='status', text='Undone. The scene is back to how it was before that message.'))
+            _chat.update(dirty=True, changed=time.time())
+    STATE['scroll'] = 0.0
+    tag_redraw()
+    return found
+
+
 def activity():
     with _lock:
         return list(_items)
+
+
+# ── Saved chats ──────────────────────────────────────────────────────────────
+# The conversation belongs to the scene. It is written to the scene's BlendRelay data
+# folder shortly after it changes, and read back when that scene is opened again.
+_chat = {'id': '', 'key': None, 'folder': '', 'created': 0.0, 'dirty': False, 'changed': 0.0, 'saved': 0.0}
+
+
+def _chat_place(scene):
+    """The scene's identity and its chat folder; ('', None) for a scene no agent has worked in."""
+    key = scene.get('blendrelay_workspace_id') if scene else ''
+    if not (isinstance(key, str) and re.fullmatch(r'[0-9a-f]{32}', key)):
+        return '', None
+    from . import bridge_ui
+    data = bridge_ui.STATE.get('root') or getattr(scene, 'blendrelay_runtime_dir', '') or bridge_ui.default_root()
+    return key, Path(data).resolve() / 'workspaces' / key / 'chats'
+
+
+def _sessions_path():
+    return Path(_chat['folder']).parent / 'conversations' / 'state.json'
+
+
+def _save_chat():
+    """Write the conversation to its scene's folder. Main thread only."""
+    if not (_chat['dirty'] and _chat['folder']):
+        return
+    with _lock:
+        items = chat_store.clean(_items)
+        checkpoint = _turn['checkpoint'] if _turn['open'] else ''
+    now = time.time()
+    try:
+        if items:
+            if not _chat['id']:
+                _chat.update(id=chat_store.new_id(), created=now)
+            chat_store.save(_chat['folder'], _chat['id'], items, _chat['created'],
+                            conversation.load(_sessions_path()), checkpoint, now)
+        else:
+            chat_store.set_current(_chat['folder'], '')
+    except (OSError, ValueError) as error:
+        print('[BlendRelay] The chat could not be saved:', error, flush=True)
+    _chat.update(dirty=False, saved=now)
+
+
+def _show_chat(key, folder, data):
+    """Replace the conversation on screen with a saved one, or with an empty one."""
+    items = list(data['items']) if data else []
+    if data and data.get('interrupted'):
+        # Blender closed, or another file was opened, while the agent was still working.
+        items.append(dict(kind='footer', text='Interrupted', state='stopped', checkpoint=data.get('checkpoint', '')))
+    with _lock:
+        _items[:] = items
+        _turn.update(start=0.0, usage='', open=False, checkpoint='')
+    _chat.update(id=data['id'] if data else '', key=key, folder=str(folder) if folder else '',
+                 created=data.get('created', 0.0) if data else 0.0, dirty=False)
+    STATE['scroll'] = 0.0
+    STATE['expanded'].clear()
+    STATE['payload'].clear()
+    STATE['lightbox'] = None
+    tag_redraw()
+
+
+def _sync_chat(scene):
+    """Follow the open scene: load its chat when the scene changes, save the chat when it changed."""
+    key, folder = _chat_place(scene)
+    if key != _chat['key']:
+        with _lock:
+            started = bool(_items)
+        if _chat['key'] == '' and key and started:
+            # The scene got its identity with its first message: this chat is that scene's.
+            _chat.update(key=key, folder=str(folder), dirty=True)
+        else:
+            _save_chat()  # Into the folder of the scene that was open until now.
+            _show_chat(key, folder, chat_store.current(folder) if folder else None)
+    if _chat['dirty']:
+        now = time.time()
+        if not _turn['open'] or now - _chat['changed'] > .8 or now - _chat['saved'] > 5.0:
+            _save_chat()
+
+
+def new_chat():
+    """Put the conversation away (it stays in History) and start an empty one."""
+    _save_chat()
+    clear_activity()
+    _chat.update(id='', created=0.0, dirty=False)
+    if _chat['folder']:
+        try:
+            chat_store.set_current(_chat['folder'], '')
+            conversation.replace(_sessions_path(), {})  # The agent starts fresh as well.
+        except OSError as error:
+            print('[BlendRelay] The new chat could not be recorded:', error, flush=True)
+
+
+def history():
+    """Saved chats of this scene, newest first, with `current` set on the one that is open."""
+    if not _chat['folder']:
+        return []
+    _save_chat()
+    return [dict(entry, current=entry['id'] == _chat['id']) for entry in chat_store.listing(_chat['folder'])]
+
+
+def history_with_sizes(limit=None):
+    """The History menu's contents: the chats with the disk space each one uses, and the total.
+
+    A file two chats share (the same pasted picture) counts for both, and once in the total.
+    """
+    chats = history()[:limit]
+    everything = {}
+    for entry in chats:
+        used = chat_store.files(_chat['folder'], entry['id'])
+        entry['bytes'] = sum(used.values())
+        everything.update(used)
+    return dict(chats=chats, total=sum(everything.values()))
+
+
+def open_chat(chat_id):
+    """Bring an earlier chat back, with the agent conversation it had."""
+    if _running():
+        _flash('Stop the task before opening another chat.')
+        return False
+    if chat_id == _chat['id']:
+        return True
+    data = chat_store.load(_chat['folder'], chat_id) if _chat['folder'] else None
+    if not data:
+        _flash('That chat is no longer available')
+        return False
+    _save_chat()
+    folder = Path(_chat['folder'])
+    _show_chat(_chat['key'], folder, data)
+    try:
+        chat_store.set_current(folder, chat_id)
+        conversation.replace(_sessions_path(), data['sessions'])
+    except OSError as error:
+        print('[BlendRelay] The chat was opened but could not be made current:', error, flush=True)
+    return True
+
+
+def _refresh_setup(scene):
+    """Keep the welcome screen's setup checklist current for the agent that is selected."""
+    from . import bridge_ui
+    agent = getattr(scene, 'blendrelay_agent_backend', '')
+    prop, default = bridge_ui.AGENT_PATHS.get(agent, ('', None))
+    configured = getattr(scene, prop, '').strip() if prop else ''
+    if default and setup_check.due(agent, configured):
+        setup_check.refresh(agent, bridge_ui.agent_display_name(agent), configured, default())
 
 
 # ── Finding editors ──────────────────────────────────────────────────────────
@@ -277,10 +462,15 @@ def _tick():
         # again counts as new. Workspaces that are not on screen keep their state.
         STATE['areas'] &= {area.as_pointer() for screen in bpy.data.screens for area in screen.areas
                            if is_ai_area(area)}
+        scene = getattr(bpy.context, 'scene', None)
+        if scene is not None:
+            _sync_chat(scene)
         if found:
             hud.ensure_hud_modal()
             chat_images.load_pending()
-    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+            if scene is not None:
+                _refresh_setup(scene)
+    except (AttributeError, OSError, ReferenceError, RuntimeError, TypeError, ValueError):
         pass
     if found and chat_images.pending():
         return .05
@@ -650,14 +840,23 @@ def _draw_block(block, x, top, width, s, bounds):
                   (1.0, 0.76, 0.76, 1.0))
     elif kind == 'footer':
         item = block['item']
-        color = {'failed': _alpha(BAD, .8), 'stopped': MUTED}.get(item.get('state'), FAINT)
-        _text(_fit(item['text'], width - 60 * s, 11 * s), x, _baseline(top, 18 * s, 11 * s), 11 * s, color)
-        if block.get('copy'):
-            label_w = _measure('Copy', 11 * s)
-            key = f'copy:{id(item)}'
-            hover = _click(bounds, key, (x + width - label_w - 12 * s, top - 20 * s, label_w + 12 * s, 22 * s),
-                           clip=True, payload=block['copy'])
-            _text('Copy', x + width - label_w, _baseline(top, 18 * s, 11 * s), 11 * s, TEXT if hover else MUTED)
+        undone = item.get('undone')
+        color = FAINT if undone else {'failed': _alpha(BAD, .8), 'stopped': MUTED}.get(item.get('state'), FAINT)
+        # Actions sit at the right: Copy the answer, Undo what this turn changed in the scene.
+        actions = [('copy', 'Copy', block.get('copy'))]
+        if not undone:
+            actions.append(('undo', 'Undo', item.get('checkpoint')))
+        right = x + width
+        for name, label, payload in actions:
+            if not payload:
+                continue
+            label_w = _measure(label, 11 * s)
+            hover = _click(bounds, f'{name}:{id(item)}', (right - label_w - 8 * s, top - 20 * s, label_w + 14 * s, 22 * s),
+                           clip=True, payload=payload)
+            _text(label, right - label_w, _baseline(top, 18 * s, 11 * s), 11 * s, TEXT if hover else MUTED)
+            right -= label_w + 18 * s
+        text = item['text'] + (' · Undone' if undone else '')
+        _text(_fit(text, right - x - 6 * s, 11 * s), x, _baseline(top, 18 * s, 11 * s), 11 * s, color)
     else:
         _text(_fit(block['item']['text'], width, 11.5 * s), x, _baseline(top, 18 * s, 11.5 * s), 11.5 * s, FAINT)
 
@@ -706,9 +905,61 @@ def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
     return limit
 
 
+def _draw_setup(bounds, x, width, bottom, top, s, agent, rows):
+    """What the chosen agent still needs, each with its fix, in place of the suggestions."""
+    room = top - bottom
+    row_h, pad = 50 * s, 14 * s
+    card_h = len(rows) * row_h + 2 * (pad - 6 * s)
+    intro = 62 * s
+    block_h = intro + card_h + 34 * s
+    y = bottom + (room + min(block_h, room)) / 2
+    title = _fit(f'Finish setting up {agent}', width, 18 * s)
+    _text(title, x + (width - _measure(title, 18 * s)) / 2, y - 18 * s, 18 * s, WHITE)
+    sub = _fit(f'{agent} needs this before it can work in your scene.', width, 12 * s)
+    _text(sub, x + (width - _measure(sub, 12 * s)) / 2, y - 42 * s, 12 * s, MUTED)
+    card_top = y - intro
+    if card_top - card_h < bottom:
+        return  # Too little room for the list; the title still says what is going on.
+    _box(x, card_top - card_h, width, card_h, 12 * s, SURFACE, BORDER, max(1.0, s))
+    colors = {'ok': GOOD, 'fail': BAD, 'wait': (1.0, 0.72, 0.25, 1.0)}
+    for index, row in enumerate(rows):
+        row_top = card_top - (pad - 6 * s) - index * row_h
+        mid = row_top - row_h / 2
+        hud._draw_circle(x + pad + 4 * s, mid + (8 * s if row['detail'] else 0), 4 * s, colors.get(row['state'], FAINT))
+        right = x + width - pad
+        for action, label in reversed(row['actions']):
+            button_w = _measure(label, 11.5 * s) + 22 * s
+            if right - button_w < x + width * .45:
+                break  # A narrow chat keeps the first action only.
+            right -= button_w
+            key = f"setup:{action}:{row['key']}"
+            hover = _click(bounds, key, (right, mid - 14 * s, button_w, 28 * s), clip=True)
+            _box(right, mid - 14 * s, button_w, 28 * s, 14 * s, SURFACE_HI if hover else BG, BORDER, max(1.0, s))
+            hud._draw_text_centered(label, right, mid - 14 * s, button_w, 28 * s, size=11.5 * s, color=TEXT)
+            right -= 6 * s
+        text_x = x + pad + 18 * s
+        text_w = right - text_x - 8 * s
+        if row['detail']:
+            _text(_fit(row['label'], text_w, 12.5 * s), text_x, mid + 3 * s, 12.5 * s, TEXT)
+            _text(_fit(row['detail'], text_w, 10.5 * s), text_x, mid - 14 * s, 10.5 * s, MUTED)
+        else:
+            _text(_fit(row['label'], text_w, 12.5 * s), text_x, mid - 4 * s, 12.5 * s, TEXT)
+    label = 'Check again'
+    label_w = _measure(label, 11 * s)
+    foot = card_top - card_h - 28 * s
+    if foot > bottom:
+        hover = _click(bounds, 'setup:recheck:all', (x + (width - label_w) / 2 - 8 * s, foot - 6 * s, label_w + 16 * s, 24 * s),
+                       clip=True)
+        _text(label, x + (width - label_w) / 2, foot, 11 * s, TEXT if hover else MUTED)
+
+
 def _draw_welcome(bounds, x, width, bottom, top, s, agent):
     room = top - bottom
     if room < 60 * s:
+        return
+    rows = setup_check.rows()
+    if rows and not setup_check.ready():
+        _draw_setup(bounds, x, width, bottom, top, s, agent, rows)
         return
     columns = 2 if width >= 560 * s else 1
     chip_h, gap, intro = 40 * s, 8 * s, 74 * s
@@ -763,13 +1014,16 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     _text('BlendRelay', name_x, _baseline(y + height, height, 14 * s), 14 * s, TEXT)
     left_end = name_x + _measure('BlendRelay', 14 * s)
 
-    buttons = [('new', '+  New chat'), ('settings', 'Settings')]
+    buttons = [('new', '+  New chat'), ('history', 'History'), ('settings', 'Settings')]
     if hud.has_console_toggle():
         buttons.append(('console', 'Console'))
     widths = [_measure(label, 11.5 * s) + 22 * s for _, label in buttons]
-    while len(buttons) > 1 and sum(widths) + 4 * s * len(buttons) > rw - left_end - 2 * pad:
-        buttons.pop()
-        widths.pop()
+    for dropped in ('console', 'history', 'settings'):
+        if sum(widths) + 4 * s * len(buttons) <= rw - left_end - 2 * pad:
+            break
+        position = next((index for index, (key, _) in enumerate(buttons) if key == dropped), None)
+        if position is not None:
+            del buttons[position], widths[position]
     x = rw - pad
     for (key, label), width in reversed(list(zip(buttons, widths))):
         x -= width
@@ -779,6 +1033,8 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     if running:
         pulse = .5 + .5 * math.sin(time.monotonic() * 5.0)
         dot, label = (1.0, 0.72, 0.25, .55 + .45 * pulse), 'Working'
+    elif not setup_check.ready():
+        dot, label = (1.0, 0.72, 0.25, 1.0), 'Setup needed'
     elif online:
         dot, label = GOOD, 'Ready'
     else:
@@ -1119,8 +1375,15 @@ def _activate(context, area, region, key):
             _flash('Stop the current task before starting a new chat.')
         else:
             bpy.ops.blendrelay.new_conversation()
-            clear_activity()
+            new_chat()
             _focus(region)
+    elif name == 'history':
+        # Sizes are read from disk here, once, not every time the open menu redraws.
+        STATE['history'] = history_with_sizes()
+        with context.temp_override(area=area, region=region):
+            bpy.ops.wm.call_menu(name=BLENDRELAY_MT_chat_history.bl_idname)
+    elif name == 'setup':
+        _setup_action(context, area, region, argument.partition(':')[0])
     elif name in ('settings', 'hide_sidebar'):
         space = area.spaces.active
         with context.temp_override(area=area, region=region):
@@ -1137,6 +1400,12 @@ def _activate(context, area, region, key):
     elif name == 'copy':
         context.window_manager.clipboard = payload or ''
         _flash('Copied')
+    elif name == 'undo':
+        if _running():
+            _flash('Stop the task before undoing.')
+        elif payload:
+            with context.temp_override(area=area, region=region):
+                bpy.ops.blendrelay.undo_turn('INVOKE_DEFAULT', version_id=payload)
     elif name == 'ref':
         bpy.ops.blendrelay.remove_reference_image(index=int(argument))
     elif name in ('img', 'refview'):
@@ -1148,6 +1417,28 @@ def _activate(context, area, region, key):
             STATE['lightbox'] = None
         else:
             box['index'] = (box['index'] + (1 if argument == 'next' else -1)) % len(box['paths'])
+
+
+def _setup_action(context, area, region, action):
+    from . import bridge_ui
+    agent = getattr(context.scene, 'blendrelay_agent_backend', '')
+    program = setup_check.executable()
+    if action == 'locate':
+        with context.temp_override(area=area, region=region):
+            bpy.ops.blendrelay.locate_agent('INVOKE_DEFAULT')
+    elif action == 'guide':
+        bpy.ops.wm.url_open(url=setup_check.INSTALL_GUIDES.get(agent, setup_check.INSTALL_GUIDES['CLAUDE']))
+    elif action == 'uv_guide':
+        bpy.ops.wm.url_open(url=setup_check.UV_GUIDE)
+    elif action == 'register':
+        if program and setup_check.register(agent, program):
+            _flash(f'Registering BlendRelay with {bridge_ui.agent_display_name(agent)}…')
+    elif action == 'copy':
+        context.window_manager.clipboard = setup_check.command_text(agent, program)
+        _flash('Copied. Paste it in a terminal.')
+    elif action == 'recheck':
+        setup_check.invalidate()
+        _flash('Checking…')
 
 
 def _lightbox_event(context, event, area, bounds, inside):
@@ -1284,6 +1575,42 @@ def _panel_classes():
     return panels
 
 
+class BLENDRELAY_OT_open_chat(bpy.types.Operator):
+    bl_idname = 'blendrelay.open_chat'
+    bl_label = 'Open Chat'
+    bl_description = 'Bring this chat back, to read it or to carry on where it stopped'
+
+    chat_id: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+
+    def execute(self, context):
+        return {'FINISHED'} if open_chat(self.chat_id) else {'CANCELLED'}
+
+
+class BLENDRELAY_MT_chat_history(bpy.types.Menu):
+    bl_idname = 'BLENDRELAY_MT_chat_history'
+    bl_label = 'Chats in This Scene'
+    SHOWN = 20
+
+    def draw(self, context):
+        layout = self.layout
+        listed = STATE.get('history') or history_with_sizes()
+        chats = listed['chats']
+        if not chats:
+            layout.label(text='No saved chats yet. They appear here after your first message.')
+            return
+        for entry in chats[:self.SHOWN]:
+            turns = entry['turns']
+            text = (f"{entry['title']}    ·    {chat_store.when(entry['updated'])}, "
+                    f"{turns} message{'s' if turns != 1 else ''}, {chat_store.size_text(entry['bytes'])}")
+            layout.operator(BLENDRELAY_OT_open_chat.bl_idname, text=text,
+                            icon='RADIOBUT_ON' if entry['current'] else 'RADIOBUT_OFF').chat_id = entry['id']
+        layout.separator()
+        if len(chats) > self.SHOWN:
+            layout.label(text=f'{len(chats) - self.SHOWN} older chats are not listed')
+        layout.label(text=f"{len(chats)} chat{'s' if len(chats) != 1 else ''} with their checkpoints and images: "
+                          f"{chat_store.size_text(listed['total'])} on disk", icon='DISK_DRIVE')
+
+
 _classes = []
 _builtin_drop = {}
 
@@ -1319,9 +1646,9 @@ def _release_image_drops():
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for panel in panels:
-        bpy.utils.register_class(panel)
-    _classes[:] = [*reversed(panels), BlendRelayAITree]
+    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history):
+        bpy.utils.register_class(cls)
+    _classes[:] = [BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat, *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
     if not bpy.app.timers.is_registered(_tick):
@@ -1330,6 +1657,8 @@ def register():
 
 
 def unregister():
+    _save_chat()
+    _chat.update(key=None)  # Read the scene's chat again when the add-on comes back.
     _release_image_drops()
     if bpy.app.timers.is_registered(_tick):
         bpy.app.timers.unregister(_tick)

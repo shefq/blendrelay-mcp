@@ -180,6 +180,15 @@ def default_opencode_path():
 AGENT_NAMES = {'ANTIGRAVITY': 'Antigravity', 'CODEX': 'Codex', 'CLAUDE': 'Claude', 'OPENCODE': 'OpenCode'}
 
 
+# Where each agent's program is set by the user, and where it is usually found.
+AGENT_PATHS = {
+    'ANTIGRAVITY': ('blendrelay_antigravity_path', default_antigravity_path),
+    'CODEX': ('blendrelay_codex_path', default_codex_path),
+    'CLAUDE': ('blendrelay_claude_path', default_claude_path),
+    'OPENCODE': ('blendrelay_opencode_path', default_opencode_path),
+}
+
+
 def agent_display_name(agent):
     return AGENT_NAMES.get(agent, str(agent).title())
 
@@ -1264,9 +1273,14 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         )
     ref_block = ''.join(f'\n[ATTACHED REFERENCE IMAGE: {path}]' for path in reference_image_paths)
     selection_views_block = ''.join(f'\n[ATTACHED SELECTED-OBJECT VIEW: {path}]' for path in selection_view_paths)
+    # A continued conversation still remembers edits that the user has since undone.
+    undo_note = ('\nNOTE: The user undid your most recent changes. The scene is back to an earlier state, so '
+                 'objects you created or edited before may be gone or different. Inspect the scene before '
+                 'relying on them.\n') if STATE.get('scene_was_undone') else ''
     full_instructions = (
         system_instructions +
         ref_hint +
+        undo_note +
         f'\nUSER REQUEST:\n{prompt}\n' +
         ref_block +
         selection_views_block +
@@ -1369,6 +1383,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
 
     stdin_content = full_instructions if use_stdin else None
     process = None
+    before = None
     STATE['active_agent_run_id']=run_id
     STATE['agent_job_errors']=[]
     STATE['agent_recovered_errors']=0
@@ -1432,6 +1447,9 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         feed('Verify the scene against my request and fix what is off', 'user', reference_images(context.scene))
     else:
         feed(prompt, 'user', reference_images(context.scene))
+    if before:
+        feed(before['version_id'], 'checkpoint')  # What this turn's Undo goes back to.
+    STATE['scene_was_undone'] = False
     redraw()
 
 
@@ -1518,6 +1536,7 @@ def check_agent():
             user_prompt = (original_request.strip() or
                            getattr(bpy.context.scene, 'blendrelay_codex_prompt', '').strip() or 'AI edit')
             cp_entry = general.checkpoint(root, f"AI: {user_prompt[:80]}")
+            feed(cp_entry['version_id'], 'saved')  # Counted in the chat's disk use.
             print(f"[BlendRelay] 💾 Checkpoint saved for completed task (version: {cp_entry['version_id'][:8]}).", flush=True)
         except Exception as cp_err:
             print(f"[BlendRelay] Note: could not save post-generation checkpoint: {cp_err}", flush=True)
@@ -1947,6 +1966,75 @@ class BR_OT_RestoreVersion(bpy.types.Operator):
     def execute(self,context):
         try:general.restore(STATE['root'] or context.scene.blendrelay_runtime_dir,self.version_id);refresh_versions()
         except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class BR_OT_LocateAgent(bpy.types.Operator):
+    bl_idname = 'blendrelay.locate_agent'
+    bl_label = 'Use This Program'
+    bl_description = "Show BlendRelay where the selected agent's command-line program is"
+
+    filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        agent = context.scene.blendrelay_agent_backend
+        prop = AGENT_PATHS.get(agent, ('', None))[0]
+        chosen = Path(bpy.path.abspath(self.filepath)) if self.filepath else None
+        if not prop or chosen is None or not chosen.is_file():
+            self.report({'WARNING'}, 'Choose the program file')
+            return {'CANCELLED'}
+        setattr(context.scene, prop, str(chosen))
+        from . import setup_check
+        setup_check.invalidate()
+        redraw()
+        return {'FINISHED'}
+
+
+class BR_OT_UndoTurn(bpy.types.Operator):
+    bl_idname = 'blendrelay.undo_turn'
+    bl_label = 'Undo This Turn'
+    bl_description = 'Put the scene back to how it was before this message'
+
+    version_id: StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+
+    def invoke(self, context, event):
+        later = ai_editor.turns_after(self.version_id)
+        message = 'The scene goes back to how it was before this message.'
+        if later:
+            message += f' The {later} message{"s" if later != 1 else ""} after it {"are" if later != 1 else "is"} undone too.'
+        message += ' It opens as a working copy: use Save As to keep it under your own file name.'
+        manager = context.window_manager
+        try:
+            return manager.invoke_confirm(self, event, title='Undo this turn?', message=message,
+                                          confirm_text='Undo', icon='QUESTION')
+        except TypeError:  # Blender before 4.1 has no custom text here.
+            return manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        process = STATE.get('agent_process') or STATE.get('codex_process')
+        if process and process.poll() is None:
+            self.report({'WARNING'}, 'Stop the task before undoing')
+            return {'CANCELLED'}
+        version_id = self.version_id
+        try:
+            general.restore(STATE['root'] or context.scene.blendrelay_runtime_dir, version_id)
+        except Exception as error:
+            self.report({'ERROR'}, str(error))
+            viewport_hud.HUD_STATE['flash_msg'] = 'This turn can no longer be undone'
+            viewport_hud.HUD_STATE['flash_time'] = time.monotonic()
+            redraw()
+            return {'CANCELLED'}
+        # Another file is open now: nothing from before the restore may be touched.
+        ai_editor.mark_undone(version_id)
+        STATE['scene_was_undone'] = True
+        viewport_hud.HUD_STATE['flash_msg'] = 'Undone'
+        viewport_hud.HUD_STATE['flash_time'] = time.monotonic()
+        refresh_versions()
+        redraw()
         return {'FINISHED'}
 
 
@@ -2385,6 +2473,8 @@ CLASSES = (
     BR_OT_ClearSketch,
     BR_OT_NewSketch,
     BR_OT_RestoreVersion,
+    BR_OT_UndoTurn,
+    BR_OT_LocateAgent,
     BR_OT_AppendPromptTag,
     BR_OT_ClearPrompt,
     BR_OT_ClearStoredData,
