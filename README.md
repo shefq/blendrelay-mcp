@@ -100,10 +100,11 @@ Install and sign in to [OpenCode](https://opencode.ai), then register BlendRelay
 
 ```sh
 opencode mcp add blendrelay --global -- uvx blendrelay-mcp mcp
+opencode reload
 opencode mcp list
 ```
 
-Confirm `blendrelay` is connected. In Blender, choose **OpenCode**, pick a `provider/model` from the list (or leave **CLI default**), and generate. BlendRelay launches `opencode run --format json` and sends the prompt on stdin. Enable **Continue** to resume the OpenCode session for this workspace, or click **New** to start cleanly.
+`opencode reload` makes the running OpenCode service load the new server. Confirm `blendrelay` is connected. In Blender, choose **OpenCode**, pick a `provider/model` from the list (or leave **CLI default**), and generate. BlendRelay launches `opencode run --format json` and sends the prompt on stdin. Enable **Continue** to resume the OpenCode session for this workspace, or click **New** to start cleanly.
 
 OpenCode does not receive a per-run MCP config. The global registration above is required. If the panel prints that the server is missing, run the command again and check `~/.config/opencode/opencode.json` for `mcp.servers.blendrelay`.
 
@@ -240,7 +241,7 @@ If Blender shows **Disconnected**:
 - Confirm the selected AI CLI is installed and signed in.
 - For Codex, run `codex mcp list` and confirm the server is named `blendrelay`.
 - For Claude, run `claude doctor` and confirm the CLI is healthy. BlendRelay supplies the MCP configuration automatically when Claude is launched from the panel.
-- For OpenCode, run `opencode mcp list` and confirm `blendrelay` is connected. Register it with `opencode mcp add blendrelay --global -- uvx blendrelay-mcp mcp` if it is missing.
+- For OpenCode, run `opencode mcp list` and confirm `blendrelay` is connected. Register it with `opencode mcp add blendrelay --global -- uvx blendrelay-mcp mcp`, then run `opencode reload`, if it is missing.
 - Rerun `uvx --refresh blendrelay-mcp setup` after installing a new Blender version.
 - Restart Blender after updating the add-on.
 
