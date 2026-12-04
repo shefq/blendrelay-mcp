@@ -37,18 +37,23 @@ bpy.context.scene.blendrelay_codex_prompt = previous_prompt
 ui.viewport_hud.HUD_STATE['typing'] = False
 bpy.context.scene.blendrelay_agent_backend = previous_backend
 import io
-claude_text = []
+from blendrelay_blender import agent_stream, ai_editor
+ai_editor.clear_activity()
+ui.feed('make it', 'user')
+claude_reader = agent_stream.Reader('Claude')
 ui.log_agent_stream(
-    '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ready"}}}\n',
-    'Claude', io.StringIO(), claude_text,
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"ready"}]}}\n',
+    'Claude', io.StringIO(), claude_reader,
 )
-assert claude_text == ['ready']
-opencode_text = []
+assert claude_reader.final() == 'ready'
+opencode_reader, opencode_log = agent_stream.Reader('OpenCode'), io.StringIO()
 ui.log_agent_stream(
     '{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"built"}}\n',
-    'OpenCode', io.StringIO(), opencode_text,
+    'OpenCode', opencode_log, opencode_reader,
 )
-assert opencode_text == ['built']
+assert opencode_reader.final() == 'built' and opencode_log.getvalue().startswith('{"type":"text"')
+assert [item['text'] for item in ai_editor.activity() if item['kind'] == 'text'] == ['ready', 'built']
+ai_editor.clear_activity()
 from blendrelay_blender import conversation
 assert conversation.event_id('{"type":"step_start","sessionID":"ses_1"}') == 'ses_1'
 assert bpy.context.scene.blendrelay_task_mode == 'AUTO'

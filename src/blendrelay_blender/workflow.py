@@ -85,6 +85,16 @@ TASK_RULES = {
     "CREATE": "Create the complete requested Blender result in coherent stages and verify every requested component.",
 }
 
+# The user watches the run in Blender. Both parts cost a few words inside responses the
+# agent sends anyway: no extra requests and no extra tool calls.
+PROGRESS_RULE = (
+    "The user follows your work live in Blender. Before each group of tool calls, write one short sentence "
+    "in plain words saying what you will do next; do not restate the plan, name tools or IDs, or explain tool output. "
+    "Give every tool call that accepts a `label` a short one that names the step for the user, such as "
+    "\"Model the bottle body\"."
+)
+
+
 def instructions(mode, instance, edit_mode, visual, only_selected, max_mcp_calls=40,
                  max_edit_attempts=10, max_job_polls=20, resource_mode="FULL_BUILD",
                  quality="HIGH", verification_passes=2, autonomous=False):
@@ -109,6 +119,7 @@ TASK STRATEGY:
 {task_rule}
 {quality_rule}
 Before editing, derive a compact internal brief containing the requested result, scope, dependencies, constraints, exclusions and acceptance checks. Do not spend a tool call reporting it.
+{PROGRESS_RULE}
 Use typed inspection and edit tools when they fit. Use execute_blender_python freely for Blender capabilities that do not have a typed tool. Return compact structured results rather than source or datablock dumps.
 {permission}
 

@@ -14,7 +14,7 @@ import bpy
 from mathutils import Vector
 from bpy.props import BoolProperty, StringProperty, EnumProperty, IntProperty, FloatProperty, CollectionProperty
 from .client import Connection,default_root
-from . import edit_context, workflow, run_metrics, conversation, agent_permissions, agent_process
+from . import edit_context, workflow, run_metrics, conversation, agent_permissions, agent_process, agent_stream
 from . import general, sketch, viewport_hud, target_region, ai_editor, ai_workspace
 from . import asset_ui, claude_model_discovery, hud_preferences, agent_preferences
 from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
@@ -33,9 +33,13 @@ def redraw():
     ai_editor.tag_redraw()
 
 
-def feed(text, kind='info', images=None):
-    """Show agent progress in the BlendRelay chat (any thread); `images` are picture files."""
-    ai_editor.add_activity(text, kind, images)
+def feed(text, kind='info', images=None, label='', ref=''):
+    """Show agent progress in the BlendRelay chat (any thread); `images` are picture files.
+
+    A tool call can carry `label`, what the agent said it is for, and `ref`, which
+    lets a later event name the same call.
+    """
+    ai_editor.add_activity(text, kind, images, label=label, ref=ref)
 
 
 def result_image_paths(result):
@@ -770,198 +774,23 @@ def ensure_connected(context=None):
         return False
 
 
-def format_tool_params(params):
-    if not isinstance(params, dict):
-        return str(params)[:80]
-    items = []
-    for k, v in params.items():
-        val_str = repr(v)
-        if len(val_str) > 60:
-            val_str = val_str[:57] + '...'
-        items.append(f"{k}={val_str}")
-    return ', '.join(items)
+def log_agent_stream(line, agent_name, log_file, reader):
+    """Keep one line of agent output in the run log, and show what it means.
 
-
-def log_agent_stream(line, agent_name, log_file, collected_text):
+    `reader` is the run's agent_stream.Reader: it knows each agent's format.
+    """
     log_file.write(line)
     log_file.flush()
-
-    line_clean = line.strip()
-    if not line_clean:
-        return
-
-    if agent_name == 'Codex' and line_clean.startswith('{'):
-        try:
-            event = json.loads(line_clean)
-            item = event.get('item', {})
-            if event.get('type') == 'item.completed' and item.get('type') == 'agent_message':
-                message = item.get('text', '')
-                collected_text.append(message + '\n')
-                print(message, flush=True)
-                feed(message, 'text')
-            elif event.get('type') in ('error', 'turn.failed'):
-                print('[Codex] ' + str(event.get('message', event.get('error', event))), flush=True)
-                feed(str(event.get('message', event.get('error', event))), 'error')
-            return
-        except ValueError:
-            pass
-
-    if agent_name == 'OpenCode' and line_clean.startswith('{'):
-        try:
-            data = json.loads(line_clean)
-            event_type = data.get('type')
-            part = data.get('part') if isinstance(data.get('part'), dict) else {}
-            if event_type == 'text':
-                text = part.get('text', '')
-                if text:
-                    print(text, flush=True)
-                    feed(text, 'text')
-                    # The newest text part is the final assistant answer; earlier
-                    # text parts were progress notes from previous steps.
-                    collected_text[:] = [text]
-            elif event_type == 'tool_use':
-                tool = part.get('tool', 'tool')
-                state = part.get('state', {})
-                status = state.get('status', '')
-                if status == 'completed':
-                    print(f"\n[OpenCode] Tool: {tool}({format_tool_params(state.get('input', {}))})", flush=True)
-                    feed(tool, 'tool')
-                elif status == 'error':
-                    print(f"\n[OpenCode] Tool failed: {tool}", flush=True)
-                    feed(tool, 'tool_error')
-            elif event_type == 'step_finish':
-                if part.get('reason') == 'stop':
-                    tokens = part.get('tokens', {}) if isinstance(part.get('tokens'), dict) else {}
-                    total = (tokens.get('input', 0) or 0) + (tokens.get('output', 0) or 0)
-                    cost = part.get('cost')
-                    cost_text = f' · ${cost:.4f}' if isinstance(cost, (int, float)) else ''
-                    print(f"\n[OpenCode] Finished ({total:,} new tokens{cost_text})", flush=True)
-                    feed(f'{total:,} new tokens{cost_text}', 'usage')
-            elif event_type == 'error':
-                error = data.get('error', {})
-                message = error.get('message') if isinstance(error, dict) else error
-                print(f"\n[OpenCode] ❌ {message}", flush=True)
-                feed(message, 'error')
-            return
-        except (ValueError, TypeError):
-            pass
-
-    # Handle Antigravity stream-json events
-    if agent_name == 'Antigravity' and line_clean.startswith('{'):
-        try:
-            data = json.loads(line_clean)
-            event = data.get('event')
-            if event == 'init':
-                init_info = data.get('init', {})
-                model = init_info.get('model', '')
-                print(f"[{agent_name}] 🚀 Session initialized · Model: {model}", flush=True)
-                return
-            if event == 'step_update':
-                step = data.get('step_update', {})
-                stype = step.get('step_type')
-                state = step.get('state')
-                if stype == 'tool':
-                    tool_name = step.get('tool_name', 'tool')
-                    info = step.get('tool_info', {})
-                    params = info.get('parameters', {})
-                    if state == 'ACTIVE':
-                        p_str = format_tool_params(params)
-                        print(f"\n[{agent_name}] 🔧 Tool Call: {tool_name}({p_str})", flush=True)
-                        feed(tool_name, 'tool')
-                    elif state == 'DONE':
-                        dur = step.get('duration_seconds', 0)
-                        out = info.get('output', '')
-                        out_prev = f" -> {str(out)[:80]}..." if out else ""
-                        print(f"[{agent_name}] ✔ Tool {tool_name} completed ({dur:.2f}s){out_prev}", flush=True)
-                    return
-                elif stype == 'agent_response':
-                    thought = step.get('thought_delta', '')
-                    if thought:
-                        print(f"[{agent_name}] 💭 {thought}", end='', flush=True)
-                    delta = step.get('text_delta', '')
-                    if delta:
-                        sys.stdout.write(delta)
-                        sys.stdout.flush()
-                        collected_text.append(delta)
-                    return
-                elif stype == 'error_message':
-                    err_msg = step.get('error_message', '') or step.get('message', '') or str(step)
-                    print(f"\n[{agent_name}] ❌ Error: {err_msg[:300]}", flush=True)
-                    feed(err_msg[:300], 'error')
-                    return
-                elif stype == 'system_message':
-                    return
-            if event == 'result':
-                res = data.get('result', {})
-                status = res.get('status', 'SUCCESS')
-                dur = res.get('duration_seconds', 0)
-                usage = res.get('usage', {})
-                tokens = usage.get('total_tokens', 0)
-                tok_str = f" · tokens: {tokens:,}" if tokens else ""
-                err_detail = res.get('error', '') or res.get('error_message', '')
-                if err_detail:
-                    print(f"\n[{agent_name}] ❌ Task failed ({status} in {dur:.1f}s): {str(err_detail)[:300]}", flush=True)
-                    feed(f'Task failed: {str(err_detail)[:300]}', 'error')
-                else:
-                    print(f"\n[{agent_name}] ✨ Finished ({status} in {dur:.1f}s{tok_str})", flush=True)
-                    if collected_text:
-                        feed(''.join(collected_text), 'text')
-                    feed(f'{tokens:,} tokens' if tokens else '', 'usage')
-                return
-        except Exception:
-            pass
-
-    if agent_name == 'Claude' and line_clean.startswith('{'):
-        try:
-            data = json.loads(line_clean)
-            msg_type = data.get('type')
-            if msg_type == 'system' and data.get('subtype') == 'init':
-                print(f"[Claude] Session initialized · Model: {data.get('model', '')}", flush=True)
-                return
-            if msg_type == 'stream_event':
-                event = data.get('event', {})
-                if event.get('type') == 'content_block_start':
-                    block = event.get('content_block', {})
-                    if block.get('type') == 'tool_use':
-                        print(f"\n[Claude] Tool Call: {block.get('name', 'tool')}", flush=True)
-                        feed(block.get('name', 'tool'), 'tool')
-                elif event.get('type') == 'content_block_delta':
-                    delta = event.get('delta', {})
-                    if delta.get('type') == 'text_delta':
-                        chunk = delta.get('text', '')
-                        if chunk:
-                            sys.stdout.write(chunk)
-                            sys.stdout.flush()
-                            collected_text.append(chunk)
-                return
-            if msg_type == 'result':
-                subtype = data.get('subtype', 'unknown')
-                cost = data.get('total_cost_usd')
-                cost_text = f' · ${cost:.4f}' if isinstance(cost, (int, float)) else ''
-                print(f"\n[Claude] Finished ({subtype}{cost_text})", flush=True)
-                # The result is Claude's final answer; streamed text also contains
-                # progress notes from earlier turns, glued together without breaks.
-                if data.get('result'):
-                    collected_text[:] = [str(data['result'])]
-                    feed(str(data['result']), 'text')
-                feed(cost_text.strip(' ·'), 'usage')
-                return
-            return
-        except (ValueError, TypeError):
-            pass
-
-    # Skip noisy glog preamble lines from the CLI runner
-    if line_clean.startswith('ERROR: logging before') or line_clean.startswith('Fetching available'):
-        return
-
-    # Standard / Codex console line
-    print(f"[{agent_name}] {line_clean}", flush=True)
-    if agent_name not in ('Antigravity', 'Claude'):
-        collected_text.append(line)
+    for event in reader.read(line):
+        if event['kind'] == 'print':
+            sys.stdout.write(event['text'] + event.get('end', '\n'))
+            sys.stdout.flush()
+        else:
+            feed(event['text'], event['kind'], label=event.get('label', ''), ref=event.get('ref', ''))
 
 
 def run_agent_reader(process, log_path, agent_name, final_path, conversation_path=None, backend=None):
-    collected_text = []
+    reader = agent_stream.Reader(agent_name)
     metrics = run_metrics.Metrics()
     try:
         with open(log_path, 'w', encoding='utf-8') as log_file:
@@ -976,7 +805,7 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
                         print('Conversation ID could not be saved:', error, flush=True)
                     conversation_path = None  # Persist immediately, once per run.
                 metrics.feed(line)
-                log_agent_stream(line, agent_name, log_file, collected_text)
+                log_agent_stream(line, agent_name, log_file, reader)
     except Exception as e:
         print(f"[{agent_name}] Stream reader error: {e}", flush=True)
     finally:
@@ -994,9 +823,9 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
             Path(log_path).with_suffix('.usage.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
         except OSError:
             pass
-        if final_path and collected_text and not Path(final_path).exists():
+        if final_path and reader.final() and not Path(final_path).exists():
             try:
-                Path(final_path).write_text(''.join(collected_text).strip(), encoding='utf-8')
+                Path(final_path).write_text(reader.final(), encoding='utf-8')
             except Exception:
                 pass
 

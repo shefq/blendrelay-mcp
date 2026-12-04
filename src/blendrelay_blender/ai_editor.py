@@ -15,7 +15,7 @@ import time
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
-from . import chat_images, chat_store, conversation, setup_check
+from . import agent_stream, chat_images, chat_store, conversation, setup_check
 from . import viewport_hud as hud
 from .prompt_editor import wrap_lines
 
@@ -39,7 +39,7 @@ STATE = {
     'history': None,     # what the History menu lists, read once when it opens
 }
 _items = []
-_turn = {'start': 0.0, 'usage': '', 'open': False, 'checkpoint': ''}
+_turn = {'start': 0.0, 'usage': '', 'open': False, 'checkpoint': '', 'thinking': ''}
 _lock = threading.Lock()
 
 # A calm neutral dark theme with one accent, close to Blender's own greys.
@@ -80,11 +80,16 @@ def _duration(seconds):
     return f'{seconds}s' if seconds < 60 else f'{seconds // 60}m {seconds % 60:02d}s'
 
 
-def add_activity(text, kind='text', images=None):
+def add_activity(text, kind='text', images=None, label='', ref=''):
     """Add an event of an agent run to the conversation. Safe to call from any thread.
 
-    Kinds: user (with the image files sent along), text, final (the run's last answer;
-    skipped when already shown), tool, tool_error, image (pictures the agent looked at,
+    Kinds: user (with the image files sent along), text (anything the agent says: a
+    note while it works, or its answer), final (the run's last answer; skipped when
+    already shown), tool and tool_error (`text` is the tool's name, `label` what the
+    agent said the call is for, `ref` names the call so that a later tool_label or
+    tool_error can add to it), thinking (the agent is reasoning and has nothing to show
+    yet; `text` is the token count so far, 'on', or empty when it is over), image (pictures
+    the agent looked at,
     in `images`), usage, status, error, checkpoint (the scene version saved before this
     turn, which its Undo restores), end / failed / stopped to close a turn, and saved
     (the scene version written after a finished turn, counted in the chat's disk use).
@@ -93,6 +98,12 @@ def add_activity(text, kind='text', images=None):
     paths = [str(path) for path in (images or ()) if path]
     now = time.time()
     with _lock:
+        if kind == 'thinking':
+            # Arrives many times a minute and is not part of the conversation: nothing to save.
+            _turn['thinking'] = text if _turn['open'] else ''
+            return
+        if kind not in ('usage', 'tool_label', 'checkpoint', 'saved'):
+            _turn['thinking'] = ''  # It said or did something.
         if kind == 'user':
             if not text:
                 return
@@ -129,9 +140,24 @@ def add_activity(text, kind='text', images=None):
                 if item['kind'] == 'text' and (item['text'] == text or (kind == 'final' and text in item['text'])):
                     return
             _items.append(dict(kind='text', text=text))
-        elif kind in ('tool', 'tool_error'):
-            if text:
-                _items.append(dict(kind='tool', text=text, ok=kind == 'tool'))
+        elif kind in ('tool', 'tool_error', 'tool_label'):
+            label = str(label or '').strip()
+            known = None
+            if ref:
+                for item in reversed(_items):
+                    if item['kind'] == 'user':
+                        break
+                    if item['kind'] == 'tool' and item.get('ref') == ref:
+                        known = item
+                        break
+            if known is not None:
+                # More about a call that is already shown: what it is for, or that it failed.
+                if label and not known.get('label'):
+                    known['label'] = label
+                if kind == 'tool_error':
+                    known['ok'] = False
+            elif text and kind != 'tool_label':
+                _items.append(dict(kind='tool', text=text, label=label, ref=str(ref or ''), ok=kind == 'tool'))
         elif kind == 'usage':
             if text:
                 _turn['usage'] = text
@@ -158,7 +184,7 @@ def add_activity(text, kind='text', images=None):
 def clear_activity():
     with _lock:
         _items.clear()
-        _turn.update(start=0.0, usage='', open=False, checkpoint='')
+        _turn.update(start=0.0, usage='', open=False, checkpoint='', thinking='')
     STATE['scroll'] = 0.0
     STATE['expanded'].clear()
     STATE['payload'].clear()
@@ -195,6 +221,30 @@ def mark_undone(version_id):
 def activity():
     with _lock:
         return list(_items)
+
+
+def tool_name(item):
+    """A tool call as the chat words it: what the agent said it is for, else the tool's name."""
+    return item.get('label') or agent_stream.tool_title(item['text'])
+
+
+def thinking():
+    """'' unless the agent is reasoning right now; then how much so far ("10,600 tokens"), or 'on'."""
+    value = _turn.get('thinking') or ''
+    return f'{int(value):,} tokens' if value.isdigit() else value
+
+
+def current_step():
+    """What the agent is doing right now: its newest tool call, until it says or does something else."""
+    if thinking():
+        return 'Thinking'
+    with _lock:
+        for item in reversed(_items):
+            if item['kind'] == 'tool':
+                return tool_name(item)
+            if item['kind'] != 'images':
+                break
+    return ''
 
 
 # ── Saved chats ──────────────────────────────────────────────────────────────
@@ -246,7 +296,7 @@ def _show_chat(key, folder, data):
         items.append(dict(kind='footer', text='Interrupted', state='stopped', checkpoint=data.get('checkpoint', '')))
     with _lock:
         _items[:] = items
-        _turn.update(start=0.0, usage='', open=False, checkpoint='')
+        _turn.update(start=0.0, usage='', open=False, checkpoint='', thinking='')
     _chat.update(id=data['id'] if data else '', key=key, folder=str(folder) if folder else '',
                  created=data.get('created', 0.0) if data else 0.0, dirty=False)
     STATE['scroll'] = 0.0
@@ -616,9 +666,18 @@ def _blocks(items, running):
     """Group conversation items into drawable blocks.
 
     A run of tool calls becomes one collapsible group; the pictures the agent looked at
-    during that run follow it as one strip.
+    during that run follow it as one strip. What the agent says before more work is a
+    note along the way; what it says last is its answer.
     """
-    blocks, answer, index = [], [], 0
+    notes, work_follows = set(), False
+    for item in reversed(items):
+        if item['kind'] in ('user', 'footer', 'status'):
+            work_follows = False  # A new turn, or a new pass over the same request.
+        elif item['kind'] == 'tool':
+            work_follows = True
+        elif item['kind'] == 'text' and work_follows:
+            notes.add(id(item))
+    blocks, answer, said, index = [], [], [], 0
     while index < len(items):
         item = items[index]
         if item['kind'] in ('tool', 'images'):
@@ -636,12 +695,15 @@ def _blocks(items, running):
             index = end
             continue
         if item['kind'] == 'user':
-            answer = []
+            answer, said = [], []
         elif item['kind'] == 'text':
-            answer.append(item['text'])
-        block = dict(type=item['kind'], item=item)
+            said.append(item['text'])
+            if id(item) not in notes:
+                answer.append(item['text'])
+        block = dict(type=item['kind'], item=item, note=id(item) in notes)
         if item['kind'] == 'footer':
-            block['copy'] = '\n\n'.join(answer)
+            # Copy takes the answer; a turn that ended without one gives what was said.
+            block['copy'] = '\n\n'.join(answer or said)
         blocks.append(block)
         index += 1
     return blocks
@@ -774,14 +836,18 @@ def _draw_block(block, x, top, width, s, bounds):
                 _box(x, y - run * height - 6 * s, width, run * height + 12 * s, 7 * s, SURFACE)
             if style != 'code':
                 code_top = None
+            # A note along the way is quieter than the answer, at the same size so that
+            # nothing moves when the agent goes on working after it.
+            note = block.get('note')
             if style == 'heading':
-                _text(text, x, _baseline(y - 4 * s, 21 * s, 14 * s), 14 * s, WHITE)
+                _text(text, x, _baseline(y - 4 * s, 21 * s, 14 * s), 14 * s, TEXT if note else WHITE)
             elif style == 'code':
-                _text(text, x + indent, _baseline(y, height, 12 * s), 12 * s, (0.80, 0.86, 0.92, 1.0))
+                _text(text, x + indent, _baseline(y, height, 12 * s), 12 * s,
+                      MUTED if note else (0.80, 0.86, 0.92, 1.0))
             elif style == 'text':
                 if marker:
-                    _text(marker, x + 2 * s, _baseline(y, height, 13 * s), 13 * s, MUTED)
-                _text(text, x + indent, _baseline(y, height, 13 * s), 13 * s, TEXT)
+                    _text(marker, x + 2 * s, _baseline(y, height, 13 * s), 13 * s, FAINT if note else MUTED)
+                _text(text, x + indent, _baseline(y, height, 13 * s), 13 * s, MUTED if note else TEXT)
             y -= height
     elif kind == 'tools':
         items = block['items']
@@ -789,6 +855,9 @@ def _draw_block(block, x, top, width, s, bounds):
         failed = sum(1 for item in items if not item['ok'])
         count = len(items)
         label = (f'Using tools · {count}' if block['live'] else f"Used {count} tool{'s' if count != 1 else ''}")
+        if count == 1 and not opened:
+            # One step says more by its name than by being counted.
+            label = _fit(tool_name(items[0]), width - 110 * s, 12 * s)
         hover = False
         if not block['live']:
             rect = (x - 6 * s, top - 24 * s, _measure(label, 12 * s) + 110 * s, 24 * s)
@@ -818,8 +887,14 @@ def _draw_block(block, x, top, width, s, bounds):
                 else:
                     _lines([(x + 16 * s, cy + 4 * s), (x + 24 * s, cy - 4 * s)], BAD, 1.5 * s)
                     _lines([(x + 16 * s, cy - 4 * s), (x + 24 * s, cy + 4 * s)], BAD, 1.5 * s)
-                _text(_fit(item['text'], width - 40 * s, 12 * s), x + 32 * s, _baseline(y, 20 * s, 12 * s),
-                      12 * s, TOOL if item['ok'] else BAD)
+                name, room = tool_name(item), width - 40 * s
+                shown = _fit(name, room, 12 * s)
+                _text(shown, x + 32 * s, _baseline(y, 20 * s, 12 * s), 12 * s, TOOL if item['ok'] else BAD)
+                tool = agent_stream.tool_title(item['text'])
+                used = _measure(shown, 12 * s) + 12 * s
+                if shown == name and name != tool and used + _measure(tool, 11 * s) <= room:
+                    # Beside what the call is for, the tool that did it.
+                    _text(tool, x + 32 * s + used, _baseline(y, 20 * s, 11 * s), 11 * s, FAINT)
                 y -= 20 * s
     elif kind == 'images':
         paths = block['paths']
@@ -867,12 +942,15 @@ def _draw_working(x, top, s, agent):
     for index in range(3):
         phase = (math.sin(now * 5.0 - index * .9) + 1) / 2
         hud._draw_circle(x + 5 * s + index * 11 * s, top - 12 * s, (2.6 + phase) * s, _alpha(ACCENT, .35 + .65 * phase))
-    label = f'{agent} is working'
+    # Long reasoning sends nothing to show, and a quiet chat looks stuck: say that it is thinking.
+    thought = thinking()
+    label = f'{agent} is thinking' if thought else f'{agent} is working'
     _text(label, x + 42 * s, _baseline(top, 24 * s, 12 * s), 12 * s, MUTED)
     started = bridge_ui.STATE.get('agent_started') or 0
-    if started:
-        _text(_duration(now - started), x + 50 * s + _measure(label, 12 * s), _baseline(top, 24 * s, 12 * s),
-              12 * s, FAINT)
+    detail = ' · '.join(part for part in (_duration(now - started) if started else '',
+                                          thought if thought != 'on' else '') if part)
+    if detail:
+        _text(detail, x + 50 * s + _measure(label, 12 * s), _baseline(top, 24 * s, 12 * s), 12 * s, FAINT)
 
 
 def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
@@ -1040,6 +1118,11 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     else:
         dot, label = FAINT, 'Starts when you send'
     dot_x = left_end + 18 * s
+    if running:
+        # The header stays in view while the conversation scrolls, so it says what is going on.
+        step, room = current_step(), x - 8 * s - (dot_x + 12 * s)
+        if step and room > _measure('Working · ', 11 * s) + 60 * s:
+            label = _fit(f'Working · {step}', room - 2 * s, 11 * s)
     if dot_x + 10 * s < x:
         hud._draw_circle(dot_x, mid, 3.5 * s, dot)
         if dot_x + 12 * s + _measure(label, 11 * s) < x - 8 * s:
