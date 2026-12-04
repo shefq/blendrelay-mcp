@@ -783,8 +783,10 @@ def log_agent_stream(line, agent_name, log_file, reader):
     log_file.flush()
     for event in reader.read(line):
         if event['kind'] == 'print':
-            sys.stdout.write(event['text'] + event.get('end', '\n'))
-            sys.stdout.flush()
+            # The real console: while a job runs, sys.stdout is that job's captured output.
+            console = sys.__stdout__ or sys.stdout
+            console.write(event['text'] + event.get('end', '\n'))
+            console.flush()
         else:
             feed(event['text'], event['kind'], label=event.get('label', ''), ref=event.get('ref', ''))
 
@@ -1029,6 +1031,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         resource_profile['verification_passes'], autonomous,
     )
     system_instructions += workflow.organic_rules(prompt)
+    system_instructions += workflow.rough_first_rule(task_mode, getattr(context.scene, 'blendrelay_rough_first', True))
     if edit_state:
         system_instructions += '\n' + edit_context.RULES
     if region_data and use_region:
@@ -1414,7 +1417,8 @@ def received(response):
         try:
             result = general.run(STATE['root'], job)
             error = result.get('error') if isinstance(result, dict) and result.get('failed') else None
-            if not error and action in ('screenshot', 'capture_focused_view'):
+            if not error and (action in ('screenshot', 'capture_focused_view')
+                              or (action == 'execute' and isinstance(result, dict) and result.get('image_path'))):
                 feed('', 'image', result_image_paths(result))  # What the agent just looked at.
             if STATE.get('active_agent_run_id'):
                 agent_permissions.record_job_outcome(STATE, action, op_id, error)
@@ -2110,6 +2114,7 @@ class BR_PT_Main(bpy.types.Panel):
 
             layout.prop(scene, 'blendrelay_task_mode')
             layout.prop(scene, 'blendrelay_verification')
+            layout.prop(scene, 'blendrelay_rough_first')
 
             budget_box = layout.box()
             profile_row = budget_box.row(align=True)
@@ -2337,6 +2342,12 @@ def register():
     bpy.types.Scene.blendrelay_auto_verify = BoolProperty(
         name='Auto-verify & fix',
         description='After editing, automatically take a viewport render, verify against prompt, and execute fixes',
+        default=True,
+    )
+    bpy.types.Scene.blendrelay_rough_first = BoolProperty(
+        name='Rough version first',
+        description='For a new build, place the whole scene as simple shapes first and then refine it, '
+                    'so that you can stop or redirect early. Off: each part is finished in turn',
         default=True,
     )
     bpy.types.Scene.blendrelay_resource_mode = EnumProperty(
@@ -2582,6 +2593,7 @@ def unregister():
         'blendrelay_include_selection',
         'blendrelay_only_selected',
         'blendrelay_auto_verify',
+        'blendrelay_rough_first',
         'blendrelay_resource_mode',
         'blendrelay_output_quality',
         'blendrelay_permission_mode',

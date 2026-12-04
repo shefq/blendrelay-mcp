@@ -98,4 +98,5 @@ def smooth(obj, angle_degrees=30):
 
 
 # Recipes for living and natural shapes are part of the same `br` namespace.
-from .organic import natural_material, blob, skin_body, fuse, paint, surface_at, rock, terrain, height_at, tree, bush, grass, scatter  # noqa: E402,F401
+from .organic import (natural_material, blob, skin_body, fuse, paint, surface_at, rock, terrain, height_at, tree, bush,  # noqa: E402,F401
+                      grass, scatter, forest, eyes, mouth, line_on, spikes, daylight, check, sculpt, tint, quads, unwrap, rig)

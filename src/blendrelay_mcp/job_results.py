@@ -57,4 +57,7 @@ def wait_and_compact(client, method, arguments, min_wait=0):
         compact['unchanged'] = True
         compact['next_step'] = ('Result already delivered. Do not poll a terminal job; use repeat_result=true only if needed.'
                                 if compact.get('status') in TERMINAL else 'Still running. Wait before checking again; do not resubmit the edit.')
+    if compact.get('status') in {'queued', 'running'} and 'next_step' not in compact:
+        compact['next_step'] = ('Still running. Wait for it with blendrelay_blender_job (this operation_id, wait_seconds=30); '
+                                'do not resubmit the edit.')
     return compact

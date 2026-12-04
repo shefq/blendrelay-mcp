@@ -434,6 +434,20 @@ def _scene_progress(before):
             'created_collection_count':len(current['collections']-before['collections']),
             'scene_object_count':len(current['objects']),'scene_bounds':bounds}
 
+def _problems_after(progress):
+    """What a build left floating or too heavy, in plain sentences; quiet when the scene is large or fine."""
+    try:
+        from . import organic
+        if not progress.get('created_object_count'):
+            return []
+        meshes = [obj for obj in bpy.context.view_layer.objects if obj.type == 'MESH' and obj.visible_get()]
+        if len(meshes) > 60 or sum(len(obj.data.polygons) for obj in meshes) > 1500000:
+            return []
+        return organic.check(quick=True)['problems'][:6]
+    except Exception:
+        return []
+
+
 def execute_code(code, label='Prompt edit'):
     """Execute Python WITHOUT checkpointing — fast path like blender-mcp.
     No .blend saves. Returns {executed, result, output}.
@@ -503,6 +517,18 @@ def execute(root, code, label='Prompt edit', save_checkpoint=False, **kwargs):
             res['before'] = before
         if after:
             res['after'] = after
+        problems = _problems_after(res['progress'])
+        if problems:
+            res['progress']['problems'] = problems
+        look = kwargs.get('look')
+        if look:
+            # The picture rides back with the result of the build: one step in place of two.
+            try:
+                shot = screenshot(root, max_dimension=kwargs.get('look_size', 1024), view=look, only=kwargs.get('look_only'))
+                res.update({key: shot[key] for key in ('image_path', 'mime_type', 'view', 'views', 'layout', 'brightness',
+                                                       'shading', 'warning') if key in shot})
+            except Exception as error:
+                res['look_error'] = f'{type(error).__name__}: {error}'
         return res
     except Exception:
         res = dict(failed=True, error=traceback.format_exc()[-12000:],
@@ -679,7 +705,173 @@ def _shrink_to_jpeg(source, target, max_side, quality):
         bpy.data.images.remove(img)
 
 
-def screenshot(root, context=None, max_dimension=512):
+def _brightness(path):
+    """Mean brightness of an image file from 0 to 1, or None when it cannot be read."""
+    try:
+        import numpy
+        img = bpy.data.images.load(str(path), check_existing=False)
+        try:
+            pixels = numpy.empty(img.size[0] * img.size[1] * 4, dtype=numpy.float32)
+            img.pixels.foreach_get(pixels)
+            return round(float(pixels.reshape(-1, 4)[::7, :3].mean()), 3)
+        finally:
+            bpy.data.images.remove(img)
+    except Exception:
+        return None
+
+
+class _Only:
+    """Show nothing but the named objects (and lights and cameras) for the length of a capture."""
+
+    def __init__(self, names):
+        self.names = set(names or ())
+        self.changed = []
+
+    def __enter__(self):
+        if not self.names:
+            return self
+        missing = [name for name in self.names if _find_object(name) is None]
+        if missing:
+            raise ValueError(f'objects to look at do not exist: {missing}')
+        keep = set()
+        for name in self.names:
+            obj = _find_object(name)
+            keep.add(obj)
+            keep.update(obj.children_recursive)
+        for obj in bpy.context.view_layer.objects:
+            if obj in keep or obj.type in ('LIGHT', 'CAMERA') or not obj.visible_get():
+                continue
+            self.changed.append((obj, obj.hide_render))
+            obj.hide_render = True
+            obj.hide_set(True)
+        return self
+
+    def __exit__(self, *_):
+        for obj, hidden in self.changed:
+            try:
+                obj.hide_render = hidden
+                obj.hide_set(False)
+            except ReferenceError:
+                pass
+
+
+AROUND = ('front', 'front right', 'back right', 'back', 'left', 'above')
+
+
+def _around(root, max_dimension, only):
+    """One image of six views around the subject: every side at once, lit from the camera.
+
+    The views are in AROUND's order, left to right in two rows. The subject is the named
+    objects, or everything visible. It is a quick render with a light of its own, so the
+    picture does not depend on the scene's lighting.
+    """
+    import math
+    import numpy
+    from mathutils import Vector
+    scene = bpy.context.scene
+    subject = ([_find_object(name) for name in only] if only else
+               [obj for obj in bpy.context.view_layer.objects
+                if obj.type in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT') and obj.visible_get() and obj.display_type != 'WIRE'])
+    corners = [obj.matrix_world @ Vector(corner) for obj in subject for corner in obj.bound_box]
+    if not corners:
+        raise RuntimeError('There is nothing to look at')
+    low = Vector(tuple(min(corner[axis] for corner in corners) for axis in range(3)))
+    high = Vector(tuple(max(corner[axis] for corner in corners) for axis in range(3)))
+    middle, reach = (low + high) / 2, max((high - low).length / 2, 1e-3)
+    r = scene.render
+    old = (r.filepath, r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format, r.engine,
+           scene.camera, r.film_transparent)
+    samples = getattr(getattr(scene, 'eevee', None), 'taa_render_samples', None)
+    wide = max(192, min(640, int(max_dimension) // 3))
+    tall = round(wide * .8)
+    lens = bpy.data.cameras.new('BlendRelay look')
+    eye = bpy.data.objects.new('BlendRelay look', lens)
+    lamp_data = bpy.data.lights.new('BlendRelay look light', 'SUN')
+    lamp_data.energy = 2.5
+    lamp = bpy.data.objects.new('BlendRelay look light', lamp_data)
+    scene.collection.objects.link(eye)
+    scene.collection.objects.link(lamp)
+    lens.lens = 50
+    distance = reach / math.tan(math.atan(lens.sensor_width / 2 / lens.lens) * .8) * 1.15
+    lens.clip_start, lens.clip_end = max(distance - reach * 3, reach * .01), distance + reach * 4
+    folder = _capture_dir(root)
+    tiles, files = [], []
+    try:
+        if r.engine == 'CYCLES':
+            r.engine = 'BLENDER_EEVEE'
+        if samples is not None:
+            scene.eevee.taa_render_samples = min(samples, 8)
+        r.resolution_x, r.resolution_y, r.resolution_percentage = wide, tall, 100
+        r.image_settings.file_format = 'PNG'
+        scene.camera = eye
+        for turn, lift in ((0, 12), (55, 18), (125, 18), (180, 12), (270, 12), (30, 68)):
+            away = Vector((math.sin(math.radians(turn)) * math.cos(math.radians(lift)),
+                           -math.cos(math.radians(turn)) * math.cos(math.radians(lift)), math.sin(math.radians(lift))))
+            eye.location = middle + away * distance
+            eye.rotation_euler = (-away).to_track_quat('-Z', 'Y').to_euler()
+            lamp.rotation_euler = (-(away + Vector((.25, 0, .35))).normalized()).to_track_quat('-Z', 'Y').to_euler()
+            file = folder / (uuid.uuid4().hex + '.png')
+            r.filepath = str(file)
+            bpy.ops.render.render(write_still=True)
+            img = bpy.data.images.load(str(file), check_existing=False)
+            pixels = numpy.empty(wide * tall * 4, dtype=numpy.float32)
+            img.pixels.foreach_get(pixels)
+            bpy.data.images.remove(img)
+            tiles.append(pixels.reshape(tall, wide, 4))
+            files.append(file)
+    finally:
+        (r.filepath, r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format, r.engine,
+         scene.camera, r.film_transparent) = old
+        if samples is not None:
+            scene.eevee.taa_render_samples = samples
+        bpy.data.objects.remove(eye)
+        bpy.data.objects.remove(lamp)
+        bpy.data.cameras.remove(lens)
+        bpy.data.lights.remove(lamp_data)
+        for file in files:
+            file.unlink(missing_ok=True)
+    # Image rows run from the bottom up, so the second row of views goes first.
+    sheet = numpy.concatenate([numpy.concatenate(tiles[3:], axis=1), numpy.concatenate(tiles[:3], axis=1)], axis=0)
+    sheet[:, wide - 1:wide + 1, :3] = sheet[:, 2 * wide - 1:2 * wide + 1, :3] = .1
+    sheet[tall - 1:tall + 1, :, :3] = .1
+    path = folder / (uuid.uuid4().hex + '.png')
+    picture = bpy.data.images.new('BlendRelay look', wide * 3, tall * 2, alpha=False)
+    try:
+        picture.pixels.foreach_set(numpy.ascontiguousarray(sheet).ravel())
+        picture.filepath_raw = str(path)
+        picture.file_format = 'PNG'
+        picture.save()
+    finally:
+        bpy.data.images.remove(picture)
+    mime_type = 'image/png'
+    if path.stat().st_size > TRANSPORT_BUDGET:
+        jpg_path = path.with_suffix('.jpg')
+        _shrink_to_jpeg(path, jpg_path, 1400, 85)
+        if jpg_path.is_file():
+            path.unlink(missing_ok=True)
+            path, mime_type = jpg_path, 'image/jpeg'
+    return dict(image_path=str(path), mime_type=mime_type, bytes=path.stat().st_size, path=str(path), view='around',
+                views=list(AROUND), layout='two rows of three, in this order from the top left',
+                brightness=round(float(sheet[::3, ::3, :3].mean()), 3))
+
+
+def screenshot(root, context=None, max_dimension=512, view='viewport', only=None):
+    """An image of the scene: the 3D viewport as it is shown; with view='camera' a quick render
+    through the scene camera, which is what the final picture will look like; with view='around'
+    six views around the subject in one image. `only` names the objects to show alone."""
+    if view not in ('viewport', 'camera', 'around'):
+        raise ValueError("view must be 'viewport', 'camera' or 'around'")
+    if only is not None and (not isinstance(only, (list, tuple)) or not all(isinstance(name, str) for name in only)):
+        raise ValueError('only must be a list of object names')
+    with _Only(only):
+        if view == 'around':
+            return _around(root, max_dimension, list(only or ()))
+        return _screenshot(root, context, max_dimension, view)
+
+
+def _screenshot(root, context, max_dimension, view):
+    if view == 'camera' and bpy.context.scene.camera is None:
+        raise RuntimeError('The scene has no camera; add one or capture the viewport')
     area = (getattr(context, 'area', None)
             if context and getattr(context, 'area', None) and context.area.type == 'VIEW_3D'
             else None)
@@ -706,6 +898,8 @@ def screenshot(root, context=None, max_dimension=512):
     try:
         max_dim = max(128, min(1920, int(max_dimension)))
         rw, rh = max(1, region.width), max(1, region.height)
+        if view == 'camera':
+            rw, rh = max(1, old[1]), max(1, old[2])
         if rw >= rh:
             r.resolution_x = max_dim
             r.resolution_y = max(1, round(max_dim * rh / rw))
@@ -715,10 +909,30 @@ def screenshot(root, context=None, max_dimension=512):
         r.resolution_percentage = 100
         r.filepath = str(path)
         r.image_settings.file_format = 'PNG'
-        with bpy.context.temp_override(window=window, area=area, region=region):
-            bpy.ops.render.opengl(write_still=True, view_context=True)
-        draw_sketch_on_image(path, sketch.strokes(scene))
+        if view == 'camera':
+            # A preview, not the final render: few samples, restored afterwards.
+            quick = [(owner, name, getattr(owner, name)) for owner, name, _ in
+                     ((getattr(scene, 'eevee', None), 'taa_render_samples', 16), (getattr(scene, 'cycles', None), 'samples', 24))
+                     if owner is not None and hasattr(owner, name)]
+            try:
+                for owner, name, value in quick:
+                    setattr(owner, name, min(value, 16 if name == 'taa_render_samples' else 24))
+                bpy.ops.render.render(write_still=True)
+            finally:
+                for owner, name, value in quick:
+                    setattr(owner, name, value)
+        else:
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                bpy.ops.render.opengl(write_still=True, view_context=True)
+            draw_sketch_on_image(path, sketch.strokes(scene))
         mime_type = 'image/png'
+        seen = dict(view=view, brightness=_brightness(path))
+        if view == 'viewport':
+            seen['shading'] = getattr(getattr(area.spaces.active, 'shading', None), 'type', '')
+        if seen['brightness'] is not None and seen['brightness'] < .02:
+            seen['warning'] = ('This image is almost black, and it is what the scene shows, not a stale capture. Look for a missing or weak '
+                               'light, a volume on the world (it renders black; put mist in a box, as br.daylight(haze=...) does), '
+                               'or a camera inside an object.')
 
         # Keep images within the model's useful vision budget. The image is
         # returned by path: the MCP gateway reads it from disk, so large
@@ -733,7 +947,7 @@ def screenshot(root, context=None, max_dimension=512):
                 path, mime_type = jpg_path, 'image/jpeg'
 
         return dict(image_path=str(path), mime_type=mime_type, bytes=path.stat().st_size,
-                    path=str(path), sketch_overlay=bool(sketch.strokes(scene)))
+                    path=str(path), sketch_overlay=bool(sketch.strokes(scene)), **seen)
     finally:
         (r.filepath, r.resolution_x, r.resolution_y,
          r.resolution_percentage, r.image_settings.file_format) = old
