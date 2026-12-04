@@ -105,7 +105,7 @@ tool('capture_focused_view','Capture Focused View','blender.submit',
       'lens_mm':{'type':'number','minimum':5,'maximum':500},
       'cycles_samples':{'type':'integer','minimum':1,'maximum':512}},
      ('target_objects',),action='capture_focused_view',read=True,output=JOB_OUTPUT,task=True)
-tool('execute_blender_python','Execute Blender Python','blender.submit','Execute arbitrary Python inside Blender. The namespace includes bpy, mathutils, and br helpers for collection, material, assign, cube, cylinder, area_light, camera, look_at, world, and smooth. Requires scene authorization.',
+tool('execute_blender_python','Execute Blender Python','blender.submit','Execute arbitrary Python inside Blender. The namespace includes bpy, mathutils, and br helpers for collection, material, assign, cube, cylinder, area_light, camera, look_at, world, and smooth, and br recipes for natural shapes: blob, skin_body and fuse make one continuous surface for a creature or character, paint colours a region of it, surface_at finds where to seat small parts on it, natural_material gives fur, skin, bark, leaf, moss and rock surfaces, and tree, bush, grass, scatter, rock, terrain and height_at make plants and ground. Requires scene authorization.',
      {**CONTROL,'code':{'type':'string','minLength':1,'maxLength':524288},'label':{'type':'string','maxLength':120},'save_checkpoint':BOOL},
      ('code',),action='execute',destructive=True,output=JOB_OUTPUT,task=True)
 tool('build_scene_batch','Build Scene Batch','blender.submit','Create common objects, materials, lights, cameras and world settings in one strict batch. Use Python for custom geometry.',

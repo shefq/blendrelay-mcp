@@ -1028,6 +1028,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         max_mcp_calls, max_edit_attempts, max_job_polls, resource_mode, output_quality,
         resource_profile['verification_passes'], autonomous,
     )
+    system_instructions += workflow.organic_rules(prompt)
     if edit_state:
         system_instructions += '\n' + edit_context.RULES
     if region_data and use_region:

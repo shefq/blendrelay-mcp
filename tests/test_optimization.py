@@ -5,7 +5,7 @@ from pathlib import Path
 from blendrelay_blender import conversation, agent_permissions
 from blendrelay_mcp.job_results import wait_and_compact
 from blendrelay_mcp.server import handle
-from blendrelay_blender.workflow import compact, choose, instructions, RESOURCE_MODE_ITEMS, resource_limits, profile
+from blendrelay_blender.workflow import compact, choose, instructions, organic_rules, RESOURCE_MODE_ITEMS, resource_limits, profile
 from blendrelay_blender.run_metrics import Metrics
 
 
@@ -97,6 +97,19 @@ class OptimizationTests(unittest.TestCase):
         self.assertIn('starting allowance is 4 MCP calls and 1 accepted edits',text)
         self.assertIn('up to 0 times',text)
         self.assertIn('does not consume an edit',text)
+
+    def test_organic_recipes_only_for_natural_subjects(self):
+        for prompt in ('Create a cute fox sitting on a mossy rock.', 'Add three oak trees behind the house',
+                       'a friendly cartoon dinosaur character', 'Scatter flowers over the meadow', 'Model a WOMAN waving'):
+            text = organic_rules(prompt)
+            self.assertIn('ORGANIC FORMS', text, prompt)
+            for recipe in ('br.blob(', 'br.skin_body(', 'br.fuse(', 'br.paint(', 'br.natural_material(', 'br.surface_at(', 'br.tree(', 'br.bush(', 'br.rock(',
+                           'br.terrain(', 'br.height_at(', 'br.grass(', 'br.scatter('):
+                self.assertIn(recipe, text)
+        # Words that only contain a subject's name do not count, and neither do manufactured things.
+        for prompt in ('Build a cute retro toy robot on a small round stage', 'Manage many manual settings and catalog them',
+                       'Create a sports car on a road', 'Paint the robot mint green', '', None):
+            self.assertEqual(organic_rules(prompt), '', prompt)
 
     def test_four_resource_modes(self):
         self.assertEqual(len(RESOURCE_MODE_ITEMS),4)

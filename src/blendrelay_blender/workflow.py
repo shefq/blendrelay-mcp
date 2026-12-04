@@ -94,6 +94,38 @@ PROGRESS_RULE = (
     "\"Model the bottle body\"."
 )
 
+# Living and natural subjects. An agent left to itself stacks spheres and cylinders for these,
+# so a request that names one gets the recipes for continuous surfaces.
+ORGANIC = (r"\b(animals?|creatures?|characters?|person|people|humans?|wom[ae]n|girls?|boys?|child(ren)?|bab(y|ies)|mascots?|"
+           r"monsters?|dragons?|dinosaurs?|dogs?|pupp(y|ies)|cats?|kittens?|fox(es)?|bears?|birds?|owls?|ducks?|penguins?|fish(es)?|"
+           r"whales?|horses?|rabbits?|bunn(y|ies)|wol(f|ves)|deer|cows?|pigs?|sheep|lions?|tigers?|elephants?|monkeys?|frogs?|"
+           r"snakes?|turtles?|mice|mouse|insects?|butterfl(y|ies)|bees?|octopus|"
+           r"trees?|oaks?|pines?|palms?|forests?|woods|plants?|bush(es)?|shrubs?|grass(y|es)?|flowers?|lea(f|ves)|foliage|gardens?|"
+           r"meadows?|jungles?|mushrooms?|vines?|moss(y)?|ferns?|cactus|cacti|"
+           r"rocks?|rocky|boulders?|stones?|cliffs?|mountains?|hills?|terrain|landscapes?|islands?|caves?|clouds?|organic)\b")
+ORGANIC_RULES = """
+ORGANIC FORMS:
+The body of a creature or character must not be left as separate stacked primitives: finish it as one continuous surface. These `br` recipes inside execute_blender_python do that, and give plants, rocks and ground a fast start. Positions are world space; each recipe returns its object and replaces an object of the same name, so a shape is corrected by calling it again with other numbers.
+- br.blob(name, balls, resolution=110, smooth=10, material=None): one smooth body from overlapping volumes, for heads, torsos, muzzles, cheeks and paws. balls = [(x, y, z, r) or (x, y, z, rx, ry, rz) or with three more numbers for rotation in degrees].
+- br.skin_body(name, chains, mirror=False, subdivision=2, material=None): tubes whose thickness changes along their length and that join smoothly, for limbs, tails, necks, ears, horns and fingers. chains = {'spine': [(x, y, z, radius), ...], 'leg': [...]}; chains that share a point are joined there; mirror=True copies everything across X.
+- br.fuse(objects, name, resolution=120, smooth=8, material=None): joins overlapping parts (blobs, skin bodies, ordinary primitives) into one seamless surface and removes the parts. Parts must overlap. Raise smooth for softer joins and resolution for finer detail.
+- br.paint(obj, material, center=None, radius=None, facing=None, sharpness=.5): colours a region of a surface with a clean edge instead of extra geometry: a belly, a muzzle, socks, a tail tip. facing=(0, 0, 1) takes the faces that look up, which is right for a fine mesh; on a coarse one use the top colour of br.natural_material.
+- br.natural_material(name, color, kind='skin', variation=.3, top=None, top_amount=.5): a material whose colour drifts in patches and whose surface has fine relief, in place of one flat colour. kind is 'fur', 'skin', 'scales', 'bark', 'leaf', 'moss', 'grass', 'rock', 'soil', 'sand', 'snow' or 'wood'. top=(r, g, b) lays a second colour on whatever faces upward, with a soft ragged edge: moss on a rock, snow on a branch.
+- br.surface_at(obj, origin, direction): the (point, normal) in world space where a ray first meets a surface, or None. Use it to seat eyes, a nose, claws or spikes on a body.
+- br.tree(name, location, height=5, trunk_radius=None, levels=4, branching=3, spread=42, gnarl=.35, crown_start=.3, crown_width=None, leaves='leaves', leaf_size=None, density=1, seed=0, bark=None, foliage=None): a flared trunk with roots, tapering boughs and clumps of leaves at their ends. leaves='canopy' gives soft rounded masses for a stylised tree, None a bare one; gnarl .6 is ancient and crooked; crown_width is the width of the crown against the height (1.3 for a broad old oak, .5 for a poplar).
+- br.bush(name, location, radius=.6, height=None, seed=0, material=None).
+- br.rock(name, location, size=1, seed=0, material=None, roughness=.35, faceted=False): size may be (x, y, z).
+- br.terrain(name, size=20, relief=.4, hill=0, hill_radius=None, seed=0, material=None, round=True): a round patch of rolling ground (round=False for a square), with one hill in the middle when hill is its height. br.height_at(obj, x, y) gives the ground height to stand things on.
+- br.grass(name, surface, height=.25, density=30, seed=0, material=None): upright tufts of grass, density of them to the square metre. br.scatter(name, surface, sources, count=200, scale=(.7, 1.3), seed=0, align=True) spreads copies of any objects (flowers, pebbles, mushrooms) over a surface. Both make instances: the object's own mesh is empty and its size reads as zero, while the copies show in the viewport and in renders.
+For a creature or character: settle the proportions and the pose first; block every body part, with recipes or your own primitives, so that neighbours overlap; fuse them into one surface; paint the colour regions; then add the small separate parts (eyes, nose, claws, teeth). Look at it from the front and from the side, and correct proportions by rebuilding with other numbers. The fused body is one ordinary mesh that can be rigged and edited later.
+The plant, rock and ground recipes are a starting point: give them your own materials and add detail, and model something yourself where that gives a better result. Keep ordinary modelling for hard, manufactured parts.
+"""
+
+
+def organic_rules(prompt):
+    """The recipes for natural shapes, when the request names a living or natural subject."""
+    return ORGANIC_RULES if re.search(ORGANIC, prompt or '', re.I) else ''
+
 
 def instructions(mode, instance, edit_mode, visual, only_selected, max_mcp_calls=40,
                  max_edit_attempts=10, max_job_polls=20, resource_mode="FULL_BUILD",
