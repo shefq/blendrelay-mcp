@@ -5,14 +5,21 @@ Layout: a 3D Viewport with the BlendRelay sidebar open (every setting and tool)
 next to the BlendRelay AI editor (activity and prompt). Blender has no API to
 create a workspace layout directly, so it duplicates the current workspace and
 rebuilds its areas with screen operators once the new workspace is active.
+
+Blender keeps workspace tabs inside each .blend file, so the tab is added again
+for every file that does not have it yet: at startup and after a file is loaded.
+The window stays on the workspace it shows; the layout is built the first time
+the tab is opened.
 """
 import bpy
+from bpy.app.handlers import persistent
 from .ai_editor import TREE_ID
 
 WORKSPACE_NAME = 'BlendRelay'
 MARK = 'blendrelay_workspace'
 AI_EDITOR_FACTOR = 0.42   # share of the width given to the AI editor
-_pending = {'tries': 0}
+_pending = {'tries': 0, 'add_tries': 0}
+_OWNER = object()   # Identifies this module's message-bus subscription.
 
 
 def find_workspace():
@@ -120,14 +127,10 @@ def _finish_layout():
     return .05 if _pending['tries'] < 60 else None
 
 
-def open_workspace(context):
-    window = context.window
-    workspace = find_workspace()
-    if workspace:
-        window.workspace = workspace
-        return workspace
+def _create(window):
+    """A new workspace marked as BlendRelay's. Blender switches the window to it."""
     names = {item.name for item in bpy.data.workspaces}
-    with context.temp_override(window=window):
+    with bpy.context.temp_override(window=window):
         bpy.ops.workspace.duplicate()
     created = [item for item in bpy.data.workspaces if item.name not in names]
     if not created:
@@ -135,11 +138,67 @@ def open_workspace(context):
     workspace = created[0]
     workspace.name = WORKSPACE_NAME
     workspace[MARK] = True
+    return workspace
+
+
+def _build_when_shown():
+    """Start building the layout if a window shows the tab and it has not been built yet."""
+    for window in bpy.context.window_manager.windows:
+        workspace = window.workspace
+        if workspace and workspace.get(MARK) and workspace.get('blendrelay_layout_stage', 0) < len(STEPS):
+            _pending['tries'] = 0
+            if not bpy.app.timers.is_registered(_finish_layout):
+                bpy.app.timers.register(_finish_layout, first_interval=.05)
+            return
+
+
+def open_workspace(context):
+    window = context.window
+    workspace = find_workspace() or _create(window)
     window.workspace = workspace
     _pending['tries'] = 0
-    if not bpy.app.timers.is_registered(_finish_layout):
+    if workspace.get('blendrelay_layout_stage', 0) < len(STEPS) and not bpy.app.timers.is_registered(_finish_layout):
         bpy.app.timers.register(_finish_layout, first_interval=.05)
     return workspace
+
+
+def _add_tab():
+    """Timer: give this file its BlendRelay tab, without leaving the workspace the user is in."""
+    _pending['add_tries'] += 1
+    if bpy.app.background:
+        return None
+    windows = bpy.context.window_manager.windows
+    if not windows:
+        return .5 if _pending['add_tries'] < 20 else None   # Blender is still starting.
+    _watch_tabs()
+    if find_workspace():
+        return None
+    window = windows[0]
+    shown = window.workspace
+    try:
+        _create(window)
+    except RuntimeError as error:
+        print('[BlendRelay] The BlendRelay tab could not be added:', error, flush=True)
+        return None
+    window.workspace = shown
+    return None
+
+
+def _add_tab_soon():
+    _pending['add_tries'] = 0
+    if not bpy.app.timers.is_registered(_add_tab):
+        bpy.app.timers.register(_add_tab, first_interval=.6)
+
+
+@persistent
+def _after_load(*_):
+    _add_tab_soon()
+
+
+def _watch_tabs():
+    """Build the layout when the tab is clicked. Subscriptions do not survive a file load, so this is repeated."""
+    bpy.msgbus.clear_by_owner(_OWNER)
+    bpy.msgbus.subscribe_rna(key=(bpy.types.Window, 'workspace'), owner=_OWNER, args=(), notify=_build_when_shown)
 
 
 class BR_OT_OpenWorkspace(bpy.types.Operator):
@@ -167,11 +226,18 @@ def register():
         menu = getattr(bpy.types, name, None)
         if menu:
             menu.append(_menu)
+    if _after_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_after_load)
+    _add_tab_soon()
 
 
 def unregister():
-    if bpy.app.timers.is_registered(_finish_layout):
-        bpy.app.timers.unregister(_finish_layout)
+    for timer in (_finish_layout, _add_tab):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+    if _after_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_after_load)
+    bpy.msgbus.clear_by_owner(_OWNER)
     for name in ('TOPBAR_MT_workspace_menu',):
         menu = getattr(bpy.types, name, None)
         if menu:

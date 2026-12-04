@@ -31,6 +31,7 @@ STATE = {
     'hover': None,
     'pressed': None,     # the control the mouse button went down on
     'scroll': 0.0,       # pixels scrolled up from the newest message
+    'scroll_drag': None, # {'region', 'grab'} while the conversation's scrollbar is held
     'content_h': 0.0,
     'expanded': set(),   # tool groups the user opened
     'areas': set(),      # AI areas already seen by the timer
@@ -413,6 +414,30 @@ def ai_areas(screen=None):
 
 def any_open(context=None):
     return any(True for _ in ai_areas())
+
+
+def captured(context):
+    """(area, region) of the chat whose scrollbar is being dragged, else None.
+
+    A held scrollbar keeps the mouse wherever it goes, as scrollbars do: the thumb sits
+    at the edge of the editor, and a drag leaves the editor easily.
+    """
+    drag = STATE['scroll_drag']
+    if not drag:
+        return None
+    for area in ai_areas(getattr(context, 'screen', None)):
+        for region in area.regions:
+            if region.type == 'WINDOW' and region.as_pointer() == drag['region']:
+                return area, region
+    STATE['scroll_drag'] = None  # The editor was closed while it was held.
+    return None
+
+
+def _scroll_thumb_to(bar, thumb_y):
+    """Scroll the conversation so that its scrollbar thumb starts at `thumb_y`."""
+    travel = bar['travel']
+    fraction = (thumb_y - bar['low']) / travel if travel > 0 else 0.0
+    STATE['scroll'] = max(0.0, min(1.0, fraction)) * bar['limit']
 
 
 def region_at(context, mx, my):
@@ -979,7 +1004,16 @@ def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
         track = view - 12 * s
         thumb = max(24 * s, track * view / total)
         thumb_y = bottom + 6 * s + (track - thumb) * (STATE['scroll'] / limit)
-        _box(x + width + 10 * s, thumb_y, 4 * s, thumb, 2 * s, _alpha(MUTED, .35))
+        bar_x = x + width + 10 * s
+        # Thicker and brighter under the mouse and while held, so it reads as something to grab.
+        held = bool(STATE['scroll_drag'])
+        active = held or STATE['hover'] == 'scrollbar'
+        thick = (7 if active else 4) * s
+        _box(bar_x + 2 * s - thick / 2, thumb_y, thick, thumb, thick / 2,
+             _alpha(TEXT if held else MUTED, .55 if held else .7 if active else .35))
+        # Wider than it looks: a thin bar is hard to hit.
+        bounds['scrollbar'] = dict(rect=(bar_x - 7 * s, bottom, 18 * s, view), low=bottom + 6 * s,
+                                   travel=track - thumb, thumb=thumb, thumb_y=thumb_y, limit=limit)
     return limit
 
 
@@ -1567,6 +1601,17 @@ def handle_event(context, event, area, region, rx, ry):
         hud._prompt_pointer(context, False)
         return _lightbox_event(context, event, area, bounds, inside)
 
+    # The conversation's scrollbar, while it is held.
+    bar = bounds.get('scrollbar')
+    drag = STATE['scroll_drag']
+    if drag:
+        if not bar or drag['region'] != region.as_pointer() or (event.type == 'LEFTMOUSE' and event.value == 'RELEASE'):
+            STATE['scroll_drag'] = None
+        elif event.type in ('MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'):
+            _scroll_thumb_to(bar, ry - drag['grab'])
+        area.tag_redraw()
+        return {'RUNNING_MODAL'}
+
     focused = hud.HUD_STATE['typing'] and hud.HUD_STATE.get('text_region') == region.as_pointer()
     hud._prompt_pointer(context, inside(bounds.get('prompt')) and not inside(bounds.get('prompt_scrollbar')))
 
@@ -1597,9 +1642,21 @@ def handle_event(context, event, area, region, rx, ry):
     over_conversation = inside(bounds.get('conv'))
     hit = next((key for key, rect in bounds.get('click', {}).items()
                 if inside(rect) and (key not in bounds.get('clip', ()) or over_conversation)), None)
-    if hit != STATE['hover']:
-        STATE['hover'] = hit
+    over_bar = bool(bar) and not hit and over_conversation and inside(bar['rect'])
+    if (hit or ('scrollbar' if over_bar else None)) != STATE['hover']:
+        STATE['hover'] = hit or ('scrollbar' if over_bar else None)
         area.tag_redraw()
+
+    if over_bar and event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK'):
+        # Grab the thumb where it was pressed; a press on the track brings the thumb there first.
+        on_thumb = bar['thumb_y'] <= ry <= bar['thumb_y'] + bar['thumb']
+        grab = ry - bar['thumb_y'] if on_thumb else bar['thumb'] / 2
+        if not on_thumb:
+            _scroll_thumb_to(bar, ry - grab)
+        STATE['scroll_drag'] = dict(region=region.as_pointer(), grab=grab)
+        STATE['pressed'] = None
+        area.tag_redraw()
+        return {'RUNNING_MODAL'}
 
     if event.type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE'):
         STATE['scroll'] += (60 if event.type == 'WHEELUPMOUSE' else -60) * s

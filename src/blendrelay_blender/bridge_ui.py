@@ -1222,7 +1222,9 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     STATE['agent_is_verification']=bool(verification_pass)
     if not verification_pass:STATE['agent_original_request']=prompt
     try:
-        if task_mode in ('BUILD','EDIT') and not verification_pass:
+        # Every turn gets a save point, whatever kind of work it is: animation, materials
+        # and lighting change the scene as much as a build does, and Undo needs somewhere to go back to.
+        if not verification_pass:
             before=general.checkpoint(root,f'Before AI: {prompt[:70]}')
             print(f"[BlendRelay] Recovery checkpoint saved (version: {before['version_id'][:8]}).",flush=True)
         connection=STATE.get('connection')

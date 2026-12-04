@@ -828,7 +828,8 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
         target_area = None
         target_region = None
 
-        ai_area, ai_region = ai_editor.region_at(context, mx, my)
+        # A held chat scrollbar keeps the mouse even outside its editor.
+        ai_area, ai_region = ai_editor.captured(context) or ai_editor.region_at(context, mx, my)
         if ai_region:
             HUD_STATE['hover'] = None
             return ai_editor.handle_event(context, event, ai_area, ai_region,
@@ -1116,6 +1117,8 @@ def _after_file_load(*_):
     HUD_STATE['typing'] = False
     HUD_STATE['dragging'] = None
     HUD_STATE['text_drag'] = None
+    from . import ai_editor
+    ai_editor.STATE['scroll_drag'] = None
     if HUD_STATE['handler'] is not None and not bpy.app.timers.is_registered(_prompt_caret_tick):
         bpy.app.timers.register(_prompt_caret_tick, first_interval=.4)
 
