@@ -381,7 +381,11 @@ def capabilities(protocol=LATEST_PROTOCOL):
     if protocol in LEGACY_PROTOCOLS:result['tasks']={'list':{},'cancel':{},'requests':{'tools':{'call':{}}}}
     else:result['extensions']={'io.modelcontextprotocol/tasks':{'version':'2026-07-28'}}
     return result
-def discover():return {'protocolVersion':LATEST_PROTOCOL,'serverInfo':SERVER_INFO,'capabilities':capabilities(),'instructions':INSTRUCTIONS}
+def discover():
+    # The 2026-07-28 DiscoverResult: supportedVersions, not protocolVersion, and serverInfo in _meta. A reply shaped
+    # like an initialize result makes current clients (Codex) reject the handshake and drop every tool.
+    return {'resultType':'complete','supportedVersions':[LATEST_PROTOCOL],'capabilities':capabilities(),'instructions':INSTRUCTIONS,
+            'ttlMs':300000,'cacheScope':'public','_meta':{'io.modelcontextprotocol/serverInfo':SERVER_INFO}}
 
 def handle(message,client):
     method=message.get('method');params=message.get('params') or {}
