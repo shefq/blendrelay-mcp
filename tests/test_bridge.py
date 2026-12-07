@@ -25,6 +25,22 @@ class GeneralBridgeTests(unittest.TestCase):
         self.assertEqual(self.service.dispatch('blender.submit',args)['result'],{'objects':1})
         with self.assertRaises(DomainError):self.service.dispatch('blender.submit',{**args,'action':'restore'})
 
+    def test_jobs_record_the_scene_open_when_the_agent_asked(self):
+        # Blender refuses a job whose scene is no longer open; the runtime only has to record it.
+        scene_a,scene_b='a'*32,'b'*32
+        self.service.dispatch('blender.poll',{'instance_id':'test','workspace_id':scene_a,'allow_python_execution':True})
+        first=self.service.dispatch('blender.submit',dict(operation_id='for-a',action='get_scene_info',arguments={}))
+        self.assertEqual(first['workspace_id'],scene_a)
+        # The job queued for A keeps A, even though B is the scene open when Blender picks it up.
+        self.assertEqual(self.service.dispatch('blender.poll',{'instance_id':'test','workspace_id':scene_b})['command']['workspace_id'],scene_a)
+        second=self.service.dispatch('blender.submit',dict(operation_id='for-b',action='get_scene_info',arguments={}))
+        self.assertEqual(second['workspace_id'],scene_b)
+        self.assertIsNone(second['agent_run_id'])
+        # During an add-on run (or while a stopped one shuts down) requests carry that run.
+        self.service.dispatch('blender.poll',{'instance_id':'test','workspace_id':scene_b,'agent_run_id':'run-1'})
+        third=self.service.dispatch('blender.submit',dict(operation_id='in-run',action='get_scene_info',arguments={}))
+        self.assertEqual(third['agent_run_id'],'run-1')
+
     def test_unreadable_files_in_the_job_folder_do_not_break_polls(self):
         # Seen when an agent wrote its own (half-finished) job files into the folder.
         jobs=self.service.bridge_dir

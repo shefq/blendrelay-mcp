@@ -81,7 +81,7 @@ def _duration(seconds):
     return f'{seconds}s' if seconds < 60 else f'{seconds // 60}m {seconds % 60:02d}s'
 
 
-def add_activity(text, kind='text', images=None, label='', ref=''):
+def add_activity(text, kind='text', images=None, label='', ref='', current=None):
     """Add an event of an agent run to the conversation. Safe to call from any thread.
 
     Kinds: user (with the image files sent along), text (anything the agent says: a
@@ -94,11 +94,14 @@ def add_activity(text, kind='text', images=None, label='', ref=''):
     in `images`), usage, status, error, checkpoint (the scene version saved before this
     turn, which its Undo restores), end / failed / stopped to close a turn, and saved
     (the scene version written after a finished turn, counted in the chat's disk use).
+    `current`, when given, is asked inside the lock whether the run is still the active one.
     """
     text = str(text or '').strip()
     paths = [str(path) for path in (images or ()) if path]
     now = time.time()
     with _lock:
+        if current is not None and not current():
+            return  # A stopped run: its last lines are only logged.
         if kind == 'thinking':
             # Arrives many times a minute and is not part of the conversation: nothing to save.
             _turn['thinking'] = text if _turn['open'] else ''
@@ -178,8 +181,32 @@ def add_activity(text, kind='text', images=None, label='', ref=''):
         else:
             if text and not (_items and _items[-1]['kind'] == 'status' and _items[-1]['text'] == text):
                 _items.append(dict(kind='status', text=text))
-        del _items[:-ITEM_LIMIT]
+        _trim()
         _chat.update(dirty=True, changed=now)
+
+
+def _trim():
+    """Keep the chat under ITEM_LIMIT items without losing a turn. Call with _lock held.
+
+    The chat is saved as it is here, so whole turns (and their Undo checkpoints) must stay:
+    the tool rows and pictures of earlier turns go first, oldest first. Only a chat that is
+    still too long after that loses its oldest turns, whole, from a message on.
+    """
+    excess = len(_items) - ITEM_LIMIT
+    if excess <= 0:
+        return
+    last_user = max((index for index, item in enumerate(_items) if item['kind'] == 'user'), default=0)
+    kept = []
+    for index, item in enumerate(_items):
+        if excess > 0 and index < last_user and item['kind'] in ('tool', 'images'):
+            excess -= 1
+            continue
+        kept.append(item)
+    if len(kept) > ITEM_LIMIT:
+        starts = [index for index, item in enumerate(kept) if item['kind'] == 'user']
+        cut = next((index for index in starts if len(kept) - index <= ITEM_LIMIT), starts[-1] if starts else 0)
+        kept = kept[cut:]
+    _items[:] = kept
 
 
 def clear_activity():
@@ -202,7 +229,7 @@ def turns_after(version_id):
     return 0
 
 
-def mark_undone(version_id):
+def mark_undone(version_id, saved=True, other_scenes=(), from_copy=False, replace=''):
     """The scene went back to this checkpoint: mark its turn, and every later one, as undone."""
     with _lock:
         found = False
@@ -212,7 +239,20 @@ def mark_undone(version_id):
                 if found:
                     item['undone'] = True
         if found:
-            _items.append(dict(kind='status', text='Undone. The scene is back to how it was before that message.'))
+            if saved:
+                note = ', and your file is saved that way.'
+            elif other_scenes:
+                note = ('. The whole file went back, its other scenes too, so it is open as a working copy and '
+                        'your file is unchanged: keep it with "Replace" in the BlendRelay panel if that is what you want.')
+            elif from_copy:
+                note = ('. This was already a working copy, so it opened as another one and your file is unchanged: '
+                        'keep it with "Replace" in the BlendRelay panel if that is what you want.')
+            elif replace:
+                note = (f'. It is open as a working copy and {replace} is unchanged: keep it with '
+                        f'"Replace {replace}" in the BlendRelay panel if that is what you want.')
+            else:
+                note = '. It is open as a working copy: use File > Save As to keep it under your own file name.'
+            _items.append(dict(kind='status', text='Undone. The scene is back to how it was before that message' + note))
             _chat.update(dirty=True, changed=time.time())
     STATE['scroll'] = 0.0
     tag_redraw()
@@ -309,20 +349,47 @@ def _show_chat(key, folder, data):
 
 def _sync_chat(scene):
     """Follow the open scene: load its chat when the scene changes, save the chat when it changed."""
+    from . import bridge_ui, general
+    try:
+        # A copied scene gets its own identity, and its own chat.
+        general.separate_copied_scenes(bridge_ui.STATE.get('root') or getattr(scene, 'blendrelay_runtime_dir', ''))
+    except (AttributeError, RuntimeError):
+        pass
     key, folder = _chat_place(scene)
     if key != _chat['key']:
+        # A task belongs to its scene: stop it first, so that its turn closes in its own chat.
+        # One that has just ended is wrapped up first, so its answer lands in its own chat.
+        bridge_ui.check_agent()
+        bridge_ui.stop_run_if_scene_changed()
         with _lock:
             started = bool(_items)
         if _chat['key'] == '' and key and started:
             # The scene got its identity with its first message: this chat is that scene's.
             _chat.update(key=key, folder=str(folder), dirty=True)
         else:
+            with _lock:
+                if _turn['open']:
+                    # Its run was stopped when the other file opened; the turn ends in its own chat.
+                    _items.append(dict(kind='footer', text='Interrupted · another scene was opened',
+                                       state='stopped', checkpoint=_turn['checkpoint']))
+                    _turn.update(open=False, thinking='')
+                    _chat.update(dirty=True, changed=time.time())
             _save_chat()  # Into the folder of the scene that was open until now.
             _show_chat(key, folder, chat_store.current(folder) if folder else None)
     if _chat['dirty']:
         now = time.time()
         if not _turn['open'] or now - _chat['changed'] > .8 or now - _chat['saved'] > 5.0:
             _save_chat()
+
+
+def shown_chat():
+    """The identity of the scene whose chat is on screen ('' for a scene without one)."""
+    return _chat['key'] or ''
+
+
+def follow_scene(scene):
+    """Show `scene`'s chat now, rather than at the next tick. Main thread only."""
+    _sync_chat(scene)
 
 
 def new_chat():
@@ -823,7 +890,14 @@ def _block_height(block, width, s):
         lines = _cached(block['item'], ('error', round(width), round(s, 3)),
                         lambda: _wrap(block['item']['text'], width - 28 * s, 12 * s))
         return len(lines) * 19 * s + 20 * s
-    return 18 * s  # status and footer
+    if kind == 'status':
+        return len(_status_lines(block['item'], width, s)) * 18 * s
+    return 18 * s  # footer
+
+
+def _status_lines(item, width, s):
+    """A status line, wrapped: some (what Undo did to the file) are too long for one line."""
+    return _cached(item, ('status', round(width), round(s, 3)), lambda: _wrap(item['text'], width, 11.5 * s))
 
 
 def _draw_block(block, x, top, width, s, bounds):
@@ -957,6 +1031,9 @@ def _draw_block(block, x, top, width, s, bounds):
             right -= label_w + 18 * s
         text = item['text'] + (' · Undone' if undone else '')
         _text(_fit(text, right - x - 6 * s, 11 * s), x, _baseline(top, 18 * s, 11 * s), 11 * s, color)
+    elif kind == 'status':
+        for index, line in enumerate(_status_lines(block['item'], width, s)):
+            _text(line, x, _baseline(top - index * 18 * s, 18 * s, 11.5 * s), 11.5 * s, FAINT)
     else:
         _text(_fit(block['item']['text'], width, 11.5 * s), x, _baseline(top, 18 * s, 11.5 * s), 11.5 * s, FAINT)
 
@@ -1017,21 +1094,42 @@ def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
     return limit
 
 
+def setup_rows_that_fit(rows, room, row_h, pad, s):
+    """The setup steps a chat `room` high can show, and the height left above them.
+
+    All of them with the full introduction when they fit. Otherwise the steps that still
+    need doing come first, as many as fit, and the subtitle goes before any step does: a
+    short chat must still offer the action that finishes setup.
+    """
+    edges = 2 * (pad - 6 * s)
+    for intro in (62 * s, 34 * s):
+        if intro + len(rows) * row_h + edges <= room:
+            return list(rows), intro
+    intro = 34 * s
+    room_for = int((room - intro - edges) // row_h)
+    if room_for < 1:
+        return [], intro
+    todo = [row for row in rows if row['state'] != 'ok'] + [row for row in rows if row['state'] == 'ok']
+    shown = todo[:room_for]
+    return [row for row in rows if row in shown], intro  # In their own order.
+
+
 def _draw_setup(bounds, x, width, bottom, top, s, agent, rows):
     """What the chosen agent still needs, each with its fix, in place of the suggestions."""
     room = top - bottom
     row_h, pad = 50 * s, 14 * s
+    rows, intro = setup_rows_that_fit(rows, room, row_h, pad, s)
     card_h = len(rows) * row_h + 2 * (pad - 6 * s)
-    intro = 62 * s
     block_h = intro + card_h + 34 * s
     y = bottom + (room + min(block_h, room)) / 2
     title = _fit(f'Finish setting up {agent}', width, 18 * s)
     _text(title, x + (width - _measure(title, 18 * s)) / 2, y - 18 * s, 18 * s, WHITE)
-    sub = _fit(f'{agent} needs this before it can work in your scene.', width, 12 * s)
-    _text(sub, x + (width - _measure(sub, 12 * s)) / 2, y - 42 * s, 12 * s, MUTED)
+    if intro > 40 * s:
+        sub = _fit(f'{agent} needs this before it can work in your scene.', width, 12 * s)
+        _text(sub, x + (width - _measure(sub, 12 * s)) / 2, y - 42 * s, 12 * s, MUTED)
     card_top = y - intro
-    if card_top - card_h < bottom:
-        return  # Too little room for the list; the title still says what is going on.
+    if not rows or card_top - card_h < bottom:
+        return  # Not even one step fits; the title still says what is going on.
     _box(x, card_top - card_h, width, card_h, 12 * s, SURFACE, BORDER, max(1.0, s))
     colors = {'ok': GOOD, 'fail': BAD, 'wait': (1.0, 0.72, 0.25, 1.0)}
     for index, row in enumerate(rows):
@@ -1039,10 +1137,15 @@ def _draw_setup(bounds, x, width, bottom, top, s, agent, rows):
         mid = row_top - row_h / 2
         hud._draw_circle(x + pad + 4 * s, mid + (8 * s if row['detail'] else 0), 4 * s, colors.get(row['state'], FAINT))
         right = x + width - pad
-        for action, label in reversed(row['actions']):
+        # A narrow chat keeps the actions that fit from the first one on: the first is the fix.
+        fitting, used = [], 0
+        for action, label in row['actions']:
             button_w = _measure(label, 11.5 * s) + 22 * s
-            if right - button_w < x + width * .45:
-                break  # A narrow chat keeps the first action only.
+            if fitting and right - used - button_w < x + width * .45:
+                break
+            fitting.append((action, label, button_w))
+            used += button_w + 6 * s
+        for action, label, button_w in reversed(fitting):
             right -= button_w
             key = f"setup:{action}:{row['key']}"
             hover = _click(bounds, key, (right, mid - 14 * s, button_w, 28 * s), clip=True)
@@ -1109,6 +1212,24 @@ def _ghost_button(bounds, key, x, y, w, h, label, s, size=11.5):
     hud._draw_text_centered(label, x, y, w, h, size=size * s, color=TEXT if hover else MUTED)
 
 
+def header_buttons(items, room, gap, more_width):
+    """Which header buttons fit in `room`, and which go into the More menu.
+
+    `items` are (key, width) in order of importance. Buttons that do not fit are never
+    dropped: they move into the More menu, which then takes `more_width` of the room.
+    The first button always stays in view. Returns (shown keys, hidden keys).
+    """
+    if sum(width for _, width in items) + gap * len(items) <= room:
+        return [key for key, _ in items], []
+    shown, used = [], more_width + gap
+    for key, width in items:
+        if shown and used + width + gap > room:
+            break
+        shown.append(key)
+        used += width + gap
+    return shown, [key for key, _ in items if key not in shown]
+
+
 def _draw_header(bounds, rw, rh, height, s, running, online):
     pad = 16 * s
     y = rh - height
@@ -1129,13 +1250,13 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     buttons = [('new', '+  New chat'), ('history', 'History'), ('settings', 'Settings')]
     if hud.has_console_toggle():
         buttons.append(('console', 'Console'))
-    widths = [_measure(label, 11.5 * s) + 22 * s for _, label in buttons]
-    for dropped in ('console', 'history', 'settings'):
-        if sum(widths) + 4 * s * len(buttons) <= rw - left_end - 2 * pad:
-            break
-        position = next((index for index, (key, _) in enumerate(buttons) if key == dropped), None)
-        if position is not None:
-            del buttons[position], widths[position]
+    width_of = {key: _measure(label, 11.5 * s) + 22 * s for key, label in buttons}
+    more_width = _measure('More', 11.5 * s) + 22 * s
+    shown, hidden = header_buttons([(key, width_of[key]) for key, _ in buttons],
+                                   rw - left_end - 2 * pad, 4 * s, more_width)
+    STATE['header_hidden'] = bounds['header_hidden'] = hidden
+    buttons = [(key, label) for key, label in buttons if key in shown] + ([('more', 'More')] if hidden else [])
+    widths = [width_of.get(key, more_width) for key, _ in buttons]
     x = rw - pad
     for (key, label), width in reversed(list(zip(buttons, widths))):
         x -= width
@@ -1494,11 +1615,14 @@ def _activate(context, area, region, key):
             bpy.ops.blendrelay.new_conversation()
             new_chat()
             _focus(region)
-    elif name == 'history':
+    elif name in ('history', 'more'):
         # Sizes are read from disk here, once, not every time the open menu redraws.
         STATE['history'] = history_with_sizes()
+        menu = BLENDRELAY_MT_chat_history if name == 'history' else BLENDRELAY_MT_header_more
+        STATE['header_hidden'] = STATE['bounds'].get(region.as_pointer(), {}).get('header_hidden',
+                                                                                  STATE.get('header_hidden'))
         with context.temp_override(area=area, region=region):
-            bpy.ops.wm.call_menu(name=BLENDRELAY_MT_chat_history.bl_idname)
+            bpy.ops.wm.call_menu(name=menu.bl_idname)
     elif name == 'setup':
         _setup_action(context, area, region, argument.partition(':')[0])
     elif name in ('settings', 'hide_sidebar'):
@@ -1783,12 +1907,31 @@ def _release_image_drops():
         handler.poll_drop = saved
 
 
+class BLENDRELAY_MT_header_more(bpy.types.Menu):
+    """The header buttons a narrow editor has no room for."""
+    bl_idname = 'BLENDRELAY_MT_header_more'
+    bl_label = 'More'
+
+    def draw(self, context):
+        layout = self.layout
+        for key in STATE.get('header_hidden') or ():
+            if key == 'history':
+                layout.menu(BLENDRELAY_MT_chat_history.bl_idname, text='History', icon='TIME')
+            elif key == 'settings':
+                space = context.space_data
+                if space is not None and hasattr(space, 'show_region_ui'):
+                    layout.prop(space, 'show_region_ui', text='Settings', icon='PREFERENCES')
+            elif key == 'console':
+                layout.operator('wm.console_toggle', text='Console', icon='CONSOLE')
+
+
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history):
+    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
         bpy.utils.register_class(cls)
-    _classes[:] = [BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat, *reversed(panels), BlendRelayAITree]
+    _classes[:] = [BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+                   *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
     if not bpy.app.timers.is_registered(_tick):

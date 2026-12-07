@@ -27,7 +27,7 @@ def policy(scene):
 def poll_fields(scene):
     try:
         from . import bridge_ui
-        run_id=bridge_ui.STATE.get('active_agent_run_id')
+        run_id=bridge_ui.reported_run_id()
     except Exception:
         run_id=None
     mode=getattr(scene,'blendrelay_resource_mode','FULL_BUILD')

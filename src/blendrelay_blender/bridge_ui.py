@@ -3,15 +3,18 @@
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import uuid
 import bpy
 from mathutils import Vector
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, StringProperty, EnumProperty, IntProperty, FloatProperty, CollectionProperty
 from .client import Connection,default_root
 from . import edit_context, workflow, run_metrics, conversation, agent_permissions, agent_process, agent_stream
@@ -22,7 +25,7 @@ from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
 STATE=dict(connection=None,online=False,instance=uuid.uuid4().hex,status='Disconnected',last_poll=0,versions=[],ack=None,root=None,
            codex_process=None,codex_output=None,codex_log=None,codex_started=0,
            agent_process=None,agent_output=None,agent_log=None,agent_backend='CODEX',agent_model='',agent_started=0,
-           active_agent_run_id=None,agent_job_errors=[],agent_recovered_errors=0,agent_expected_edit=False,agent_successful_edits=0,workspace_id=None,
+           active_agent_run_id=None,agent_job_errors=[],agent_recovered_errors=0,agent_expected_edit=False,agent_successful_edits=0,workspace_id=None,stopped_runs=set(),agent_workspace_id=None,agent_file=None,in_job=False,reopened_run=None,reopened_runs=set(),
            agent_verify_after=False,agent_is_verification=False,agent_original_request='')
 
 
@@ -33,13 +36,14 @@ def redraw():
     ai_editor.tag_redraw()
 
 
-def feed(text, kind='info', images=None, label='', ref=''):
+def feed(text, kind='info', images=None, label='', ref='', current=None):
     """Show agent progress in the BlendRelay chat (any thread); `images` are picture files.
 
     A tool call can carry `label`, what the agent said it is for, and `ref`, which
-    lets a later event name the same call.
+    lets a later event name the same call. `current`, when given, says whether the run
+    the line comes from is still the active one; it is asked inside the chat's lock.
     """
-    ai_editor.add_activity(text, kind, images, label=label, ref=ref)
+    ai_editor.add_activity(text, kind, images, label=label, ref=ref, current=current)
 
 
 def result_image_paths(result):
@@ -565,6 +569,17 @@ def add_reference_images(context, paths):
 PASTED_KEEP = 60  # Pasted images kept in the data folder; the oldest are deleted beyond this.
 
 
+def pasted_in_chats(root):
+    """Names of the pasted pictures that saved chats under `root` still show."""
+    names = set()
+    for chat in Path(root).glob('workspaces/*/chats/*.json'):
+        try:
+            names.update(re.findall(r'pasted-[^"\\/]+?\.png', chat.read_text(encoding='utf-8', errors='replace')))
+        except OSError:
+            pass
+    return names
+
+
 def read_clipboard_image(window, folder, keep=()):
     """Save the image on the system clipboard as a PNG in `folder`; return its path, or None.
 
@@ -624,8 +639,9 @@ def read_clipboard_image(window, folder, keep=()):
     if target:
         kept = {str(Path(str(value)).resolve()) for value in keep} | {str(target.resolve())}
         old = sorted(target.parent.glob('pasted-*.png'), key=lambda item: item.stat().st_mtime, reverse=True)
+        in_chats = pasted_in_chats(target.parent.parent) if old[PASTED_KEEP:] else set()
         for stale in old[PASTED_KEEP:]:
-            if str(stale.resolve()) not in kept:
+            if str(stale.resolve()) not in kept and stale.name not in in_chats:
                 try:
                     stale.unlink()
                 except OSError:
@@ -774,10 +790,12 @@ def ensure_connected(context=None):
         return False
 
 
-def log_agent_stream(line, agent_name, log_file, reader):
+def log_agent_stream(line, agent_name, log_file, reader, current=None, run=''):
     """Keep one line of agent output in the run log, and show what it means.
 
-    `reader` is the run's agent_stream.Reader: it knows each agent's format.
+    `reader` is the run's agent_stream.Reader: it knows each agent's format. `current`
+    says whether the run is still the active one; a stopped run's last lines are only
+    logged, so they cannot land in the chat of a scene opened since.
     """
     log_file.write(line)
     log_file.flush()
@@ -788,11 +806,15 @@ def log_agent_stream(line, agent_name, log_file, reader):
             console.write(event['text'] + event.get('end', '\n'))
             console.flush()
         else:
-            feed(event['text'], event['kind'], label=event.get('label', ''), ref=event.get('ref', ''))
+            ref = event.get('ref', '')
+            feed(event['text'], event['kind'], label=event.get('label', ''),
+                 ref=f'{run}:{ref}' if ref and run else ref, current=current)  # Refs: unique across a turn's runs.
 
 
-def run_agent_reader(process, log_path, agent_name, final_path, conversation_path=None, backend=None):
+def run_agent_reader(process, log_path, agent_name, final_path, conversation_path=None, backend=None, run_id=None):
     reader = agent_stream.Reader(agent_name)
+    # A run that ended by itself may still have lines to show; only a stopped one is silenced.
+    current = (lambda: run_id not in STATE['stopped_runs']) if run_id else None
     metrics = run_metrics.Metrics()
     try:
         with open(log_path, 'w', encoding='utf-8') as log_file:
@@ -807,7 +829,7 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
                         print('Conversation ID could not be saved:', error, flush=True)
                     conversation_path = None  # Persist immediately, once per run.
                 metrics.feed(line)
-                log_agent_stream(line, agent_name, log_file, reader)
+                log_agent_stream(line, agent_name, log_file, reader, current, run=run_id or '')
     except Exception as e:
         print(f"[{agent_name}] Stream reader error: {e}", flush=True)
     finally:
@@ -838,6 +860,9 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     if active_proc and active_proc.poll() is None:
         agent_name = agent_display_name(STATE.get('agent_backend', 'CODEX'))
         raise RuntimeError(f'An {agent_name} prompt is already running. Click Cancel Running Task or wait for it to finish.')
+    if not STATE.get('active_agent_run_id') and reported_run_id():
+        # Until it is gone its requests are refused by its own ID; a new run would take them over.
+        raise RuntimeError('The last task is still stopping. Send again in a moment.')
     prompt = (prompt_override or context.scene.blendrelay_codex_prompt).strip()
     agent = getattr(context.scene, 'blendrelay_agent_backend', agent_preferences.DEFAULT_AGENT)
     agent_name = agent_display_name(agent)
@@ -1153,11 +1178,12 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         image_paths = reference_vision_paths + selection_view_paths
         args = [
             str(executable),
-            'exec', *agent_permissions.codex_automatic_review_args(), '--cd', str(workdir),
+            'exec', *agent_permissions.codex_automatic_review_args(), '--cd', str(scene_root),
             *(['resume', resume_id] if resume_id else []), '--json',
             *( ['--image', *image_paths] if image_paths else [] ),
-            # A saved scene's folder is rarely a Git repository, and Codex refuses to start
-            # outside one ("Not inside a trusted directory") unless told that this is fine.
+            # Codex runs in the scene's own BlendRelay folder, so its workspace-write sandbox
+            # never reaches the user's files next to the .blend. That folder is not a Git
+            # repository, and Codex refuses to start outside one unless told this is fine;
             # BlendRelay edits the scene through MCP and keeps its own checkpoints.
             '--skip-git-repo-check',
             *( ['--model', model] if model else [] ),
@@ -1218,6 +1244,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     process = None
     before = None
     STATE['active_agent_run_id']=run_id
+    STATE['agent_workspace_id']=general.workspace_id(context.scene, root)
+    STATE['agent_file']=bpy.data.filepath  # Save As keeps the scene's ID: the file tells versions apart.
     STATE['agent_job_errors']=[]
     STATE['agent_recovered_errors']=0
     STATE['agent_expected_edit']=task_mode in ('BUILD','EDIT') and not verification_pass
@@ -1257,7 +1285,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
 
     reader_thread = threading.Thread(
         target=run_agent_reader,
-        args=(process, log_path, agent_name, final_path, conversation_path if context.scene.blendrelay_continue_conversation else None, agent),
+        args=(process, log_path, agent_name, final_path, conversation_path if context.scene.blendrelay_continue_conversation else None, agent, run_id),
         daemon=True,
     )
     reader_thread.start()
@@ -1276,6 +1304,9 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     STATE['status'] = f'{agent_name} ({model}) is working on the Blender prompt…'
     if not verification_pass:
         STATE['turn_references'] = []  # Set again by the chat when it takes the images out of its composer.
+    # The chat moves to this scene first, even when the task starts before its timer noticed a
+    # scene switch: the turn, and everything the run says, belong to this scene's chat.
+    ai_editor.follow_scene(context.scene)
     if verification_pass:
         feed('Checking the result and fixing anything that looks off', 'status')
     elif prompt_override:
@@ -1310,6 +1341,21 @@ def check_agent():
         agent=agent_name,
     )
     verify_after=bool(failure is None and STATE.get('agent_verify_after') and STATE.get('agent_successful_edits',0))
+    # The run may end just as the user opens another scene: what follows a run (a repair pass,
+    # a checkpoint, its answer in the chat) belongs to its own scene, never to the one open now.
+    run_scene=STATE.get('agent_workspace_id')
+    run_id=STATE.get('active_agent_run_id')
+    # A file opened after the agent exited, before this tick (File > Revert): even the run's
+    # own file no longer holds what it changed since the last save.
+    reopened=bool(run_id) and STATE.get('reopened_run') == run_id
+    STATE['reopened_run']=None
+    own_scene=run_is_here() and not reopened
+    own_chat=ai_editor.shown_chat() == run_scene
+    def tell(text, kind):
+        if own_chat:
+            feed(text, kind)
+    if not own_scene:
+        verify_after=False
     original_request=STATE.get('agent_original_request','')
     recovered=STATE.get('agent_recovered_errors',0)
     STATE['agent_process'] = None
@@ -1359,27 +1405,36 @@ def check_agent():
             ]
             message = clean_lines[-1] if clean_lines else 'Completed'
         STATE['status'] = f'{agent_name} finished' + (f': {message[:200]}' if message else '')
-        feed(message, 'final')
-        feed('', 'end')
+        if reopened and run_is_here():
+            STATE['status'] = f'{agent_name} finished, but the file was opened again; no check or checkpoint was made'
+        elif not own_scene:
+            STATE['status'] = f'{agent_name} finished in another scene; no check or checkpoint was made here'
+        tell(message, 'final')
+        if reopened:
+            tell('The file was opened again as this task finished, so the changes it made since the file '
+                 'was last saved are gone. No check or checkpoint was made.', 'status')
+        tell('', 'end')
         print(f"\n[BlendRelay] {agent_name} task finished successfully (code 0).", flush=True)
         if recovered:
             print(f"[BlendRelay] The agent recovered from {recovered} failed Blender "
                   f"job{'s' if recovered != 1 else ''}; a later edit succeeded.", flush=True)
         try:
+            if not own_scene:
+                raise RuntimeError('another scene is open now')
             root = STATE.get('root') or default_root()
             # The chat clears its prompt box after sending, so prefer the stored request.
             user_prompt = (original_request.strip() or
                            getattr(bpy.context.scene, 'blendrelay_codex_prompt', '').strip() or 'AI edit')
             cp_entry = general.checkpoint(root, f"AI: {user_prompt[:80]}")
-            feed(cp_entry['version_id'], 'saved')  # Counted in the chat's disk use.
+            tell(cp_entry['version_id'], 'saved')  # Counted in the chat's disk use.
             print(f"[BlendRelay] 💾 Checkpoint saved for completed task (version: {cp_entry['version_id'][:8]}).", flush=True)
         except Exception as cp_err:
             print(f"[BlendRelay] Note: could not save post-generation checkpoint: {cp_err}", flush=True)
     else:
         log_name = Path(log_path).name if log_path else 'log'
         STATE['status'] = f'{failure} Open log: {log_name}'
-        feed(f'{failure} Log: {log_name}', 'error')
-        feed('', 'failed')
+        tell(f'{failure} Log: {log_name}', 'error')
+        tell('', 'failed')
         print(f"\n[BlendRelay] ❌ {failure} Log: {log_path}", flush=True)
     print("=" * 60 + "\n", flush=True)
     refresh_versions()
@@ -1400,6 +1455,33 @@ def set_online(online):
         redraw()
 
 
+def scene_changed_since(job):
+    """Why `job` must not run here: '' while the scene it was meant for is still the one open.
+
+    The runtime records the scene open when the agent asked. Opening another file in the
+    same Blender keeps the instance, so without this the job would edit the other file.
+    """
+    if job.get('agent_run_id') and job['agent_run_id'] in STATE['stopped_runs']:
+        return 'This task was stopped, so its requests are not carried out. Nothing was changed.'
+    if job.get('agent_run_id') and job['agent_run_id'] in STATE['reopened_runs']:
+        return ('The file was opened again after this task finished, and this request may depend on '
+                'changes that are now gone, so it was not carried out. Nothing was changed.')
+    wanted = job.get('workspace_id')
+    if not wanted:
+        return ''  # A runtime from before scenes were recorded on jobs.
+    scene = bpy.context.scene
+    if scene is not None and scene.get('blendrelay_workspace_id') == wanted:
+        return ''
+    return ('The scene this request was for is no longer open in Blender: another scene or file was opened. '
+            'Nothing was changed. Stop here; the user can send the request again in the scene that is open now.')
+
+
+def job_of_this_run(job):
+    """Whether `job` counts toward the running task's outcome: never a stopped run's late request."""
+    active = STATE.get('active_agent_run_id')
+    return bool(active) and job.get('agent_run_id') in (None, '', active)
+
+
 def received(response):
     if 'error' in response:
         print(f"[BlendRelay Bridge] ❌ Error from runtime: {response['error']['message']}", flush=True)
@@ -1415,12 +1497,19 @@ def received(response):
         STATE['status'] = f'Running: {action}'
         redraw()
         try:
-            result = general.run(STATE['root'], job)
+            wrong_scene = scene_changed_since(job)
+            if wrong_scene:
+                raise RuntimeError(wrong_scene)
+            STATE['in_job'] = True  # A file this job opens (a restore) stays the run's own.
+            try:
+                result = general.run(STATE['root'], job)
+            finally:
+                STATE['in_job'] = False
             error = result.get('error') if isinstance(result, dict) and result.get('failed') else None
             if not error and (action in ('screenshot', 'capture_focused_view')
                               or (action == 'execute' and isinstance(result, dict) and result.get('image_path'))):
                 feed('', 'image', result_image_paths(result))  # What the agent just looked at.
-            if STATE.get('active_agent_run_id'):
+            if job_of_this_run(job):
                 agent_permissions.record_job_outcome(STATE, action, op_id, error)
             if error:
                 print(f"[BlendRelay Bridge] ❌ Job '{action}' failed: {error}", flush=True)
@@ -1430,7 +1519,7 @@ def received(response):
         except Exception as e:
             result = None
             error = str(e)
-            if STATE.get('active_agent_run_id'):
+            if job_of_this_run(job):
                 agent_permissions.record_job_outcome(STATE, action, op_id, error)
             print(f"[BlendRelay Bridge] ❌ Exception in job '{action}': {e}", flush=True)
         if IMAGE_PATHS_FEATURE not in STATE.get('runtime_features', ()):
@@ -1449,6 +1538,10 @@ def timer():
         STATE['need_redraw'] = False
         redraw()
     check_codex()
+    try:
+        stop_run_if_scene_changed()
+    except Exception as error:
+        print(f'[BlendRelay] Could not check the scene of the running task: {error}', flush=True)
     viewport_hud.ensure_hud_modal()
     c=STATE['connection']
     if c:
@@ -1579,27 +1672,146 @@ class BR_OT_CancelAgent(bpy.types.Operator):
     bl_label = 'Cancel AI Agent Task'
     bl_description = 'Terminate the currently running AI agent task'
     def execute(self, context):
-        proc = STATE.get('agent_process') or STATE.get('codex_process')
-        if proc:
-            try:
-                # The whole process tree: an npm .cmd shim would otherwise leave the agent running.
-                agent_process.cancel(
-                    proc, backend=STATE.get('agent_backend', ''),
-                    session_id=getattr(proc, 'agent_session_id', ''),
-                    executable=getattr(proc, 'agent_executable', ''),
-                )
-            except Exception as error:
-                print(f'[BlendRelay] Could not stop the agent process: {error}', flush=True)
-            STATE['agent_process'] = None
-            STATE['codex_process'] = None
-            STATE['active_agent_run_id'] = None
-            STATE['agent_job_errors'] = []
-            STATE['agent_verify_after'] = False
-            STATE['status'] = 'Task cancelled by user'
-            feed('', 'stopped')
-            print("\n[BlendRelay] 🛑 Task cancelled by user.\n" + "=" * 60 + "\n", flush=True)
-            redraw()
+        stop_agent_run('Task cancelled by user')
         return {'FINISHED'}
+
+
+STOPPING_SECONDS = 20.0
+
+
+def reported_run_id():
+    """The run the runtime should stamp new requests with.
+
+    While a stopped run's agent may still be shutting down, its ID is reported instead of
+    none: a request it still sends is then refused, never run as a request with no run
+    in whatever scene is open by then.
+    """
+    if STATE.get('active_agent_run_id'):
+        return STATE['active_agent_run_id']
+    stopping = STATE.get('stopping_run')
+    if stopping:
+        run_id, process, deadline = stopping
+        if process.poll() is None and time.monotonic() < deadline:
+            return run_id
+        STATE['stopping_run'] = None
+    return None
+
+
+def open_scene_is(workspace_id):
+    """Whether the scene open now is the one with this identity."""
+    scene = bpy.context.scene
+    if scene is None or not workspace_id:
+        return False
+    root = STATE.get('root') or getattr(scene, 'blendrelay_runtime_dir', '') or default_root()
+    return general.known_workspace_id(scene, root) == workspace_id
+
+
+def same_file(first, second):
+    """Whether two .blend paths name the same file ('' for an unsaved file)."""
+    if not first or not second:
+        return (first or '') == (second or '')
+    return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
+
+
+def run_is_here():
+    """Whether the scene open now is the run's own: the same scene, in the same file.
+
+    A file saved with Save As keeps the scene's ID, so the ID alone would take an older
+    version of the project, opened from Open Recent, for the run's own scene.
+    """
+    if not open_scene_is(STATE.get('agent_workspace_id')):
+        return False
+    return STATE.get('agent_file') is None or same_file(bpy.data.filepath, STATE['agent_file'])
+
+
+def run_scene_changed():
+    """Whether a run is going and the scene open now is not the one it started in."""
+    process = STATE.get('agent_process') or STATE.get('codex_process')
+    if not process or process.poll() is not None:
+        return False
+    return not run_is_here()
+
+
+def stop_run_if_scene_changed():
+    """A run belongs to the scene it started in: when another scene is open, in this file or
+    another, stop it. Reopening the run's own file stops it too (see stop_run_for_other_scene)."""
+    if run_scene_changed():
+        stop_agent_run('Task stopped: another scene or file was opened',
+                       'Stopped: another scene or file was opened, so the task could not go on editing its own.')
+        return True
+    return False
+
+
+def stop_agent_run(status, note=''):
+    """Stop the running agent, if any, and close its turn in the chat. Returns whether one ran."""
+    proc = STATE.get('agent_process') or STATE.get('codex_process')
+    if not proc:
+        return False
+    try:
+        # The whole process tree: an npm .cmd shim would otherwise leave the agent running.
+        agent_process.cancel(
+            proc, backend=STATE.get('agent_backend', ''),
+            session_id=getattr(proc, 'agent_session_id', ''),
+            executable=getattr(proc, 'agent_executable', ''),
+        )
+    except Exception as error:
+        print(f'[BlendRelay] Could not stop the agent process: {error}', flush=True)
+    if STATE.get('active_agent_run_id'):
+        with ai_editor._lock:  # From here no line of this run reaches the chat (see feed).
+            STATE['stopped_runs'].add(STATE['active_agent_run_id'])
+        STATE['stopping_run'] = (STATE['active_agent_run_id'], proc, time.monotonic() + STOPPING_SECONDS)
+    STATE['agent_process'] = None
+    STATE['codex_process'] = None
+    STATE['active_agent_run_id'] = None
+    STATE['agent_job_errors'] = []
+    STATE['agent_verify_after'] = False
+    STATE['status'] = status
+    if note:
+        feed(note, 'status')
+    feed('', 'stopped')
+    print(f"\n[BlendRelay] 🛑 {status}.\n" + "=" * 60 + "\n", flush=True)
+    redraw()
+    return True
+
+
+@persistent
+def stop_run_for_other_scene(_unused=None):
+    """After a file is opened: the timer checks the same about every tick, this is at once."""
+    if STATE.get('in_job') and STATE.get('agent_process'):
+        # The run's own request opened it (a restore): the run goes on in that file.
+        STATE['agent_file'] = bpy.data.filepath
+        return
+    process = STATE.get('agent_process') or STATE.get('codex_process')
+    if not process:
+        return
+    if process.poll() is not None:
+        # The agent has exited and the next tick will finish its turn: mark this run, so that
+        # what follows it (a repair pass, a checkpoint) is not made in the file opened now,
+        # even when that is the run's own file again. Requests still queued under its ID may
+        # build on what the reopened file lost, and which of them would be safe cannot be told
+        # (another MCP client's are stamped with the run too), so they are refused as well.
+        # Kept apart from stopped_runs: the agent's last lines and reply still reach the chat.
+        if STATE.get('active_agent_run_id'):
+            STATE['reopened_run'] = STATE['active_agent_run_id']
+            STATE['reopened_runs'].add(STATE['active_agent_run_id'])
+        return
+    if run_is_here():
+        # The same file again (File > Revert, Open Recent): what the task changed since the
+        # last save is gone, so it cannot go on as if it were there. Undo and Restore Version
+        # wait for the task, so nothing of BlendRelay's own reopens a file during a run.
+        stop_agent_run('Task stopped: the file was opened again',
+                       'Stopped: the file was opened again, so the changes this task made since it was '
+                       'last saved are gone and it could not go on.')
+        return
+    stop_run_if_scene_changed()
+
+
+@persistent
+def follow_saved_file(_unused=None):
+    """Save As during a run: the run goes on in the file under its new name."""
+    process = STATE.get('agent_process') or STATE.get('codex_process')
+    if process and process.poll() is None:
+        STATE['agent_file'] = bpy.data.filepath
 
 
 class BR_OT_RefreshModels(bpy.types.Operator):
@@ -1800,9 +2012,34 @@ class BR_OT_RestoreVersion(bpy.types.Operator):
     version_id:StringProperty()
     def invoke(self,context,event):return context.window_manager.invoke_confirm(self,event)
     def execute(self,context):
-        try:general.restore(STATE['root'] or context.scene.blendrelay_runtime_dir,self.version_id);refresh_versions()
+        process = STATE.get('agent_process') or STATE.get('codex_process')
+        if process and process.poll() is None:
+            # It would open a copy under the running task; stop the task first, as for Undo.
+            self.report({'WARNING'}, 'Stop the task before restoring a version')
+            return {'CANCELLED'}
+        try:
+            # Opens a working copy; the panel then offers to replace the saved file with it.
+            outcome=general.restore(STATE['root'] or context.scene.blendrelay_runtime_dir,self.version_id)
+            refresh_versions()
         except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
+        self.report({'INFO'},outcome['message'])
         return {'FINISHED'}
+
+
+def draw_working_copy_banner(layout):
+    """When a restore left a working copy open, say so where the user looks, with a way out."""
+    if not general.is_working_copy():
+        return
+    box = layout.box()
+    box.alert = True
+    box.label(text='This is a restored working copy', icon='ERROR')
+    box.label(text='Ctrl+S saves this copy, not your file.')
+    original = general.working_copy_origin()  # This copy's own file, never another project's.
+    # Opens Save As on that file, so the destination is shown before anything is replaced.
+    op = box.operator('wm.save_as_mainfile', text=f'Replace {Path(original).name}…' if original else 'Save As…',
+                      icon='FILE_TICK')
+    if original:
+        op.filepath = original
 
 
 class BR_OT_LocateAgent(bpy.types.Operator):
@@ -1836,19 +2073,42 @@ class BR_OT_UndoTurn(bpy.types.Operator):
     bl_description = 'Put the scene back to how it was before this message'
 
     version_id: StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+    message: StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+
+    def draw(self, context):
+        # Blender's own confirm box puts the message on one line, too wide for the window.
+        column = self.layout.column(align=True)
+        for line in textwrap.wrap(self.message, 62):
+            column.label(text=line)
 
     def invoke(self, context, event):
         later = ai_editor.turns_after(self.version_id)
         message = 'The scene goes back to how it was before this message.'
         if later:
             message += f' The {later} message{"s" if later != 1 else ""} after it {"are" if later != 1 else "is"} undone too.'
-        message += ' It opens as a working copy: use Save As to keep it under your own file name.'
+        root = STATE['root'] or context.scene.blendrelay_runtime_dir
+        target = general.restore_target(root, self.version_id)
+        saves = general.undo_saves_to(root, self.version_id)
+        others = general.other_scenes()
+        replace = f'; use "Replace {Path(target).name}" in the BlendRelay panel to keep it.' if target else '.'
+        if saves:
+            message += (f' {Path(saves).name} is saved in this state; '
+                        'how the scene is now is kept as a checkpoint.')
+        elif others:
+            # A checkpoint is the whole file: saving it would also undo work in the other scenes.
+            names = ', '.join(others[:3]) + (f' and {len(others) - 3} more' if len(others) > 3 else '')
+            message += (f' This file has {len(others) + 1} scenes, and Undo puts the whole file back, {names} included. '
+                        'It opens as a working copy and your file is not changed' + replace)
+        elif general.is_working_copy():
+            message += ' This is a working copy, so Undo opens another one and your file is not changed' + replace
+        else:
+            message += ' It opens as a working copy: use Save As to keep it under your own file name.'
+        self.message = message
         manager = context.window_manager
         try:
-            return manager.invoke_confirm(self, event, title='Undo this turn?', message=message,
-                                          confirm_text='Undo', icon='QUESTION')
-        except TypeError:  # Blender before 4.1 has no custom text here.
-            return manager.invoke_confirm(self, event)
+            return manager.invoke_props_dialog(self, width=440, title='Undo this turn?', confirm_text='Undo')
+        except TypeError:  # Blender before 4.1 has no custom title here.
+            return manager.invoke_props_dialog(self, width=440)
 
     def execute(self, context):
         process = STATE.get('agent_process') or STATE.get('codex_process')
@@ -1856,8 +2116,12 @@ class BR_OT_UndoTurn(bpy.types.Operator):
             self.report({'WARNING'}, 'Stop the task before undoing')
             return {'CANCELLED'}
         version_id = self.version_id
+        # Only the open file, and only while it has this one scene (see general.undo_saves_to).
+        others = general.other_scenes()
+        was_copy = general.is_working_copy()
         try:
-            general.restore(STATE['root'] or context.scene.blendrelay_runtime_dir, version_id)
+            outcome = general.restore(STATE['root'] or context.scene.blendrelay_runtime_dir, version_id,
+                                      save_to_original=True)
         except Exception as error:
             self.report({'ERROR'}, str(error))
             viewport_hud.HUD_STATE['flash_msg'] = 'This turn can no longer be undone'
@@ -1865,9 +2129,13 @@ class BR_OT_UndoTurn(bpy.types.Operator):
             redraw()
             return {'CANCELLED'}
         # Another file is open now: nothing from before the restore may be touched.
-        ai_editor.mark_undone(version_id)
+        replace = Path(general.working_copy_origin()).name if general.working_copy_origin() else ''
+        ai_editor.mark_undone(version_id, saved=bool(outcome.get('saved_to')), other_scenes=others,
+                              from_copy=was_copy, replace=replace)
         STATE['scene_was_undone'] = True
-        viewport_hud.HUD_STATE['flash_msg'] = 'Undone'
+        viewport_hud.HUD_STATE['flash_msg'] = ('Undone' if outcome.get('saved_to') else
+                                               f'Undone · working copy: use Replace {replace}' if replace else
+                                               'Undone · working copy: use Save As')
         viewport_hud.HUD_STATE['flash_time'] = time.monotonic()
         refresh_versions()
         redraw()
@@ -2022,6 +2290,7 @@ class BR_PT_Main(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
+        draw_working_copy_banner(layout)
 
         # ── 1. Compact header and connection status ─────────────────────────
         header_row = layout.row(align=True)
@@ -2569,9 +2838,17 @@ def register():
     ai_workspace.register()
     refresh_models_async()
     bpy.app.timers.register(timer, first_interval=.1, persistent=True)
+    if stop_run_for_other_scene not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(stop_run_for_other_scene)
+    if follow_saved_file not in bpy.app.handlers.save_post:
+        bpy.app.handlers.save_post.append(follow_saved_file)
 
 
 def unregister():
+    if stop_run_for_other_scene in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(stop_run_for_other_scene)
+    if follow_saved_file in bpy.app.handlers.save_post:
+        bpy.app.handlers.save_post.remove(follow_saved_file)
     hud_preferences.unregister()
     agent_preferences.unregister()
     asset_ui.unregister()

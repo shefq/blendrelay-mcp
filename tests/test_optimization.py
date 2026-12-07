@@ -111,6 +111,13 @@ class OptimizationTests(unittest.TestCase):
         self.assertIn('channelbags', text)
         self.assertIn("'BLENDER_EEVEE'", text)
 
+    def test_guidance_names_the_engine_blender_4_has(self):
+        from blendrelay_blender.workflow import blender_rule
+        rule = blender_rule((4, 5, 9))
+        self.assertIn("'BLENDER_EEVEE_NEXT'", rule)
+        self.assertNotIn('channelbags', rule)
+        self.assertIn("'BLENDER_EEVEE'", blender_rule((5, 2, 0)))
+
     def test_a_build_step_can_return_a_picture(self):
         from blendrelay_mcp.server import TOOLS, validate
         build = TOOLS['execute_blender_python']['inputSchema']['properties']

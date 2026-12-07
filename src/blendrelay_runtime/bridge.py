@@ -201,8 +201,11 @@ class Bridge:
                                   'in this Blender session; choose a new operation_id')
             if not stale:
                 return old
+        # The scene open, and the add-on's agent run going, when the request came: Blender refuses
+        # the job if another scene is open by the time it runs, or if that run was stopped.
         job = dict(operation_id=operation_id, instance_id=instance_id, action=action, arguments=arguments or {},
-                 fingerprint=fingerprint, status='queued', created_at=time.time(), poll_count=0)
+                 fingerprint=fingerprint, status='queued', created_at=time.time(), poll_count=0,
+                 workspace_id=session.get('workspace_id'), agent_run_id=session.get('agent_run_id'))
         self._write_job(job)
         return job
 

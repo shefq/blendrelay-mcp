@@ -16,22 +16,91 @@ from . import sketch, edit_context, scene_helpers
 
 # ── Version / checkpoint helpers ─────────────────────────────────────────────
 
-def workspace_id(scene=None, root=None):
-    """Return the persistent scene identity, recovering it by file path when possible."""
+ID_KEY = 'blendrelay_workspace_id'
+NAME_KEY = 'blendrelay_workspace_scene'  # The scene's name when it got its identity.
+
+
+def _index_keys(scene):
+    """Keys of the scene in workspace_index.json: the file and the scene together, then
+    (for files that have a single scene, as written by earlier releases) the file alone."""
+    file_key = str(Path(bpy.data.filepath).resolve()).casefold()
+    keys = [file_key + '|' + scene.name]
+    if len(bpy.data.scenes) == 1:
+        keys.append(file_key)
+    return keys
+
+
+def _scene_named_for(identity, root):
+    """The scene name BlendRelay last recorded for `identity` in its data folder, or ''."""
+    if not root:
+        return ''
+    try:
+        data = json.loads((Path(root) / 'workspaces' / identity / 'workspace.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return ''
+    return data.get('scene_name') or '' if isinstance(data, dict) else ''
+
+
+def separate_copied_scenes(root=None):
+    """Give each scene of the file its own identity.
+
+    Blender copies custom properties when it copies a scene (New Scene > Copy), so a copy
+    would share its original's identity: its chat, its checkpoints and its agent runs. The
+    scene still named as when it got the identity keeps it; each other one gets a new one.
+    Returns the scenes that got a new identity.
+    """
+    groups = {}
+    for scene in bpy.data.scenes:
+        identity = scene.get(ID_KEY)
+        if isinstance(identity, str):
+            groups.setdefault(identity, []).append(scene)
+    renewed = []
+    for identity, scenes in groups.items():
+        if len(scenes) < 2:
+            continue
+        # Files from before NAME_KEY: the scene the data folder last saw with this identity.
+        recorded = _scene_named_for(identity, root)
+        keeper = (next((scene for scene in scenes if scene.get(NAME_KEY) == scene.name), None)
+                  or next((scene for scene in scenes if recorded and scene.name == recorded), None)
+                  or scenes[0])
+        for scene in scenes:
+            if scene is not keeper:
+                scene[ID_KEY] = uuid.uuid4().hex
+                scene[NAME_KEY] = scene.name
+                renewed.append(scene)
+    return renewed
+
+
+def known_workspace_id(scene=None, root=None):
+    """The scene's identity if it has one, stored in it or recovered from the index; else None."""
     scene = scene or bpy.context.scene
-    identity = scene.get('blendrelay_workspace_id')
+    if scene is None:
+        return None
+    separate_copied_scenes(root)
+    identity = scene.get(ID_KEY)
     if not identity and root is not None and bpy.data.filepath:
         index_path = Path(root).resolve() / 'workspace_index.json'
         try:
             index = json.loads(index_path.read_text(encoding='utf-8'))
-            identity = index.get(str(Path(bpy.data.filepath).resolve()).casefold())
-        except (OSError, ValueError, TypeError):
+            identity = next((index[key] for key in _index_keys(scene) if index.get(key)), None)
+        except (OSError, ValueError, TypeError, AttributeError):
             identity = None
+        if identity and any(other.get(ID_KEY) == identity for other in bpy.data.scenes if other != scene):
+            identity = None  # Another scene of this file already has it.
+    return identity or None
+
+
+def workspace_id(scene=None, root=None):
+    """Return the persistent scene identity, recovering it by file path when possible."""
+    scene = scene or bpy.context.scene
+    identity = known_workspace_id(scene, root)
     if not identity:
         identity = uuid.uuid4().hex
     if not isinstance(identity, str) or len(identity) != 32 or any(c not in '0123456789abcdef' for c in identity):
         raise RuntimeError('Invalid scene workspace ID')
-    scene['blendrelay_workspace_id'] = identity
+    scene[ID_KEY] = identity
+    if scene.get(NAME_KEY) != scene.name:
+        scene[NAME_KEY] = scene.name  # Follows a rename; copies were given their own identity above.
     return identity
 
 
@@ -72,7 +141,7 @@ def workspace_root(root, scene=None):
             index = json.loads(index_path.read_text(encoding='utf-8')) if index_path.exists() else {}
         except (OSError, ValueError, TypeError):
             index = {}
-        key = str(Path(bpy.data.filepath).resolve()).casefold()
+        key = _index_keys(scene)[0]
         if index.get(key) != identity:
             index[key] = identity
             temporary = index_path.with_suffix('.tmp')
@@ -109,7 +178,90 @@ def checkpoint(root, label):
     return entry
 
 
-def restore(root, version_id):
+def _user_file(root, filepath):
+    """`filepath` as a string when it is one of the user's own .blend files, else ''.
+
+    Files in BlendRelay's data folder (checkpoints, earlier working copies) are not.
+    """
+    if not filepath:
+        return ''
+    path = Path(filepath).resolve()
+    try:
+        path.relative_to(Path(root).resolve())
+        return ''
+    except ValueError:
+        pass
+    return str(path) if path.is_file() else ''
+
+
+def is_working_copy(root=None):
+    """Whether the open file is a copy that Undo or a restore opened inside BlendRelay's data folder:
+    <data>/workspaces/<scene id>/restored_scenes/<name>.blend."""
+    parts = Path(bpy.data.filepath).parts if bpy.data.filepath else ()
+    return len(parts) >= 4 and parts[-2] == 'restored_scenes' and parts[-4] == 'workspaces'
+
+
+def _origin_record(working):
+    """The file beside a working copy that says which of the user's files it was restored for."""
+    return Path(working).with_suffix('.origin.json')
+
+
+def working_copy_origin():
+    """The user's file the open working copy belongs to; '' when it is not a working copy, when
+    that is not known (no record) or when the file no longer exists. Read per copy, so a copy
+    reopened later never offers another project's file."""
+    if not is_working_copy():
+        return ''
+    try:
+        original = json.loads(_origin_record(bpy.data.filepath).read_text(encoding='utf-8')).get('original')
+    except (OSError, ValueError, AttributeError):
+        return ''
+    return str(Path(original)) if isinstance(original, str) and original and Path(original).is_file() else ''
+
+
+def undo_saves_to(root, version_id):
+    """The file Undo may save the restored scene over: the user's own file, only while it is
+    the file open, has no other scene, and is the file the checkpoint was taken in. ''
+    otherwise, and always in a working copy.
+
+    A checkpoint holds the whole file, so saving it would also undo the other scenes; a
+    working copy can hold an old version with fewer scenes than the saved project; and a
+    copy made with Save As shares the scene's history, so a checkpoint from one version of
+    the project must never be saved over another.
+    """
+    if other_scenes():
+        return ''
+    own = _user_file(root, bpy.data.filepath)
+    entry = next((e for e in versions(root) if e['version_id'] == version_id), None) if version_id else None
+    taken_in = _user_file(root, (entry or {}).get('original_filepath'))
+    return own if own and taken_in and Path(own) == Path(taken_in) else ''
+
+
+def restore_target(root, version_id=None):
+    """The user's own file a restored version belongs to, for the explicit Replace action: the
+    file open now or, when that is a working copy, the file the version came from."""
+    entry = next((e for e in versions(root) if e['version_id'] == version_id), None) if version_id else None
+    return (_user_file(root, bpy.data.filepath) or working_copy_origin()
+            or _user_file(root, (entry or {}).get('original_filepath')))
+
+
+def other_scenes():
+    """The names of the open file's scenes other than the current one.
+
+    A checkpoint holds the whole file, so going back to one puts these back as well.
+    """
+    current = bpy.context.scene
+    return [scene.name for scene in bpy.data.scenes if scene != current]
+
+
+def restore(root, version_id, save_to_original=False):
+    """Open the scene as it was at `version_id`.
+
+    With `save_to_original`, the restored scene is then saved under the user's own file
+    name, so that Ctrl+S goes on saving that file. The checkpoint taken first keeps how
+    the scene was before, so this can be reversed. When there is no such file, or it
+    cannot be written, the scene stays open as a working copy in BlendRelay's data folder.
+    """
     entries = versions(root)
     entry = next((e for e in entries if e['version_id'] == version_id), None)
     if entry is None:
@@ -117,13 +269,41 @@ def restore(root, version_id):
     path = Path(entry['path']).resolve()
     if path.parent != version_root(root).resolve() or not path.is_file():
         raise RuntimeError('Version file is unavailable')
+    target = restore_target(root, version_id)
+    # Only ever the file open now: never, from a working copy, the file a version came from.
+    original = undo_saves_to(root, version_id) if save_to_original else ''
     backup = checkpoint(root, 'Before restoring ' + entry['label'])
     working = workspace_root(root) / 'restored_scenes' / (uuid.uuid4().hex + '.blend')
     working.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, working)
     bpy.ops.wm.open_mainfile(filepath=str(working), load_ui=False, use_scripts=False)
-    return dict(restored_version=version_id, backup=backup, working_copy=str(working),
-                message='Restored into a new working copy. Use Save As for your preferred file destination.')
+    result = dict(restored_version=version_id, backup=backup, working_copy=str(working), saved_to='',
+                  original=target)
+    if original:
+        try:
+            # Blender keeps the file's previous contents as .blend1, as on any save.
+            done = bpy.ops.wm.save_as_mainfile(filepath=original, check_existing=False)
+            saved = 'FINISHED' in done and Path(bpy.data.filepath).resolve() == Path(original)
+        except RuntimeError as error:
+            print(f'[BlendRelay] The restored scene could not be saved to {original}: {error}', flush=True)
+            saved = False
+        if saved:
+            try:
+                working.unlink()
+            except OSError:
+                pass
+            result.update(working_copy='', saved_to=original,
+                          message='Restored and saved to your file. The version before is kept as a checkpoint.')
+            return result
+    if target:
+        try:
+            _origin_record(working).write_text(json.dumps({'original': target}), encoding='utf-8')
+        except OSError as error:
+            print(f'[BlendRelay] Could not note which file the working copy belongs to: {error}', flush=True)
+    result['message'] = ('Restored into a working copy in BlendRelay\'s data folder; your file is unchanged. '
+                         + (f'Use "Replace {Path(target).name}" in the BlendRelay panel to keep this version there.'
+                            if target else 'Use File > Save As to keep it under your own file name.'))
+    return result
 
 
 # ── Unicode-safe object lookup ────────────────────────────────────────────────
@@ -708,12 +888,11 @@ def _shrink_to_jpeg(source, target, max_side, quality):
 def _brightness(path):
     """Mean brightness of an image file from 0 to 1, or None when it cannot be read."""
     try:
-        import numpy
         img = bpy.data.images.load(str(path), check_existing=False)
         try:
-            pixels = numpy.empty(img.size[0] * img.size[1] * 4, dtype=numpy.float32)
+            pixels = _float_pixels(img.size[0] * img.size[1])
             img.pixels.foreach_get(pixels)
-            return round(float(pixels.reshape(-1, 4)[::7, :3].mean()), 3)
+            return _mean_brightness(pixels)
         finally:
             bpy.data.images.remove(img)
     except Exception:
@@ -758,6 +937,63 @@ class _Only:
 AROUND = ('front', 'front right', 'back right', 'back', 'left', 'above')
 
 
+# Pixels are handled as plain float arrays, not NumPy: an add-on can put its own NumPy in
+# Blender's shared modules folder, and a broken copy there replaces Blender's for everyone.
+
+def _float_pixels(count):
+    """A zeroed RGBA float buffer for `count` pixels, for Image.pixels.foreach_get/foreach_set."""
+    return array('f', bytes(4 * 4 * count))
+
+
+def _contact_sheet(tiles, wide, tall):
+    """Six RGBA tiles of `wide` x `tall` as one image, three across, with thin dark lines between.
+
+    Image rows run from the bottom up, so the second row of views is written first.
+    """
+    row = wide * 4
+    sheet = array('f')
+    for group in (tiles[3:], tiles[:3]):
+        for y in range(tall):
+            start = y * row
+            for tile in group:
+                sheet.extend(tile[start:start + row])
+    width = wide * 3
+    line = (.1, .1, .1)
+    for y in range(tall * 2):
+        for x in (wide - 1, wide, 2 * wide - 1, 2 * wide):
+            index = (y * width + x) * 4
+            sheet[index:index + 3] = array('f', line)
+    for y in (tall - 1, tall):
+        for x in range(width):
+            index = (y * width + x) * 4
+            sheet[index:index + 3] = array('f', line)
+    return sheet
+
+
+def _mean_brightness(pixels, step=7):
+    """Mean of the colour channels over every `step`-th pixel of an RGBA float buffer."""
+    stride = 4 * step
+    samples = len(pixels[0::stride])
+    if not samples:
+        return None
+    total = sum(pixels[0::stride]) + sum(pixels[1::stride]) + sum(pixels[2::stride])
+    return round(total / (3 * samples), 3)
+
+
+def around_tile_width(max_dimension):
+    """The width each of the six views is rendered at: a third of `max_dimension`, but at
+    least 96 px so a small request still shows something (the sheet is scaled down after)."""
+    return max(96, min(640, int(max_dimension) // 3))
+
+
+def around_sheet_size(max_dimension):
+    """The size of the finished six-view image: never wider than `max_dimension`."""
+    wide = around_tile_width(max_dimension)
+    width, height = 3 * wide, 2 * round(wide * .8)
+    limit = max(1, min(int(max_dimension), width))
+    return limit, max(1, round(height * limit / width))
+
+
 def _around(root, max_dimension, only):
     """One image of six views around the subject: every side at once, lit from the camera.
 
@@ -766,7 +1002,6 @@ def _around(root, max_dimension, only):
     picture does not depend on the scene's lighting.
     """
     import math
-    import numpy
     from mathutils import Vector
     scene = bpy.context.scene
     subject = ([_find_object(name) for name in only] if only else
@@ -780,9 +1015,10 @@ def _around(root, max_dimension, only):
     middle, reach = (low + high) / 2, max((high - low).length / 2, 1e-3)
     r = scene.render
     old = (r.filepath, r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format, r.engine,
-           scene.camera, r.film_transparent)
+           scene.camera, r.film_transparent, r.use_border, r.use_crop_to_border, r.pixel_aspect_x, r.pixel_aspect_y)
     samples = getattr(getattr(scene, 'eevee', None), 'taa_render_samples', None)
-    wide = max(192, min(640, int(max_dimension) // 3))
+    # Three views side by side; the finished sheet is scaled to fit the size asked for.
+    wide = around_tile_width(max_dimension)
     tall = round(wide * .8)
     lens = bpy.data.cameras.new('BlendRelay look')
     eye = bpy.data.objects.new('BlendRelay look', lens)
@@ -798,10 +1034,16 @@ def _around(root, max_dimension, only):
     tiles, files = [], []
     try:
         if r.engine == 'CYCLES':
-            r.engine = 'BLENDER_EEVEE'
+            try:
+                r.engine = 'BLENDER_EEVEE'
+            except TypeError:  # Blender 4.2 to 4.5 name it EEVEE Next.
+                r.engine = 'BLENDER_EEVEE_NEXT'
         if samples is not None:
             scene.eevee.taa_render_samples = min(samples, 8)
         r.resolution_x, r.resolution_y, r.resolution_percentage = wide, tall, 100
+        # A render region would crop each view to part of the picture, and stretched pixels would distort it.
+        r.use_border = r.use_crop_to_border = False
+        r.pixel_aspect_x = r.pixel_aspect_y = 1.0
         r.image_settings.file_format = 'PNG'
         scene.camera = eye
         for turn, lift in ((0, 12), (55, 18), (125, 18), (180, 12), (270, 12), (30, 68)):
@@ -814,14 +1056,18 @@ def _around(root, max_dimension, only):
             r.filepath = str(file)
             bpy.ops.render.render(write_still=True)
             img = bpy.data.images.load(str(file), check_existing=False)
-            pixels = numpy.empty(wide * tall * 4, dtype=numpy.float32)
-            img.pixels.foreach_get(pixels)
-            bpy.data.images.remove(img)
-            tiles.append(pixels.reshape(tall, wide, 4))
+            try:
+                if tuple(img.size) != (wide, tall):
+                    img.scale(wide, tall)  # Whatever the render settings did, every tile has the same size.
+                pixels = _float_pixels(wide * tall)
+                img.pixels.foreach_get(pixels)
+            finally:
+                bpy.data.images.remove(img)
+            tiles.append(pixels)
             files.append(file)
     finally:
         (r.filepath, r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format, r.engine,
-         scene.camera, r.film_transparent) = old
+         scene.camera, r.film_transparent, r.use_border, r.use_crop_to_border, r.pixel_aspect_x, r.pixel_aspect_y) = old
         if samples is not None:
             scene.eevee.taa_render_samples = samples
         bpy.data.objects.remove(eye)
@@ -830,14 +1076,14 @@ def _around(root, max_dimension, only):
         bpy.data.lights.remove(lamp_data)
         for file in files:
             file.unlink(missing_ok=True)
-    # Image rows run from the bottom up, so the second row of views goes first.
-    sheet = numpy.concatenate([numpy.concatenate(tiles[3:], axis=1), numpy.concatenate(tiles[:3], axis=1)], axis=0)
-    sheet[:, wide - 1:wide + 1, :3] = sheet[:, 2 * wide - 1:2 * wide + 1, :3] = .1
-    sheet[tall - 1:tall + 1, :, :3] = .1
+    sheet = _contact_sheet(tiles, wide, tall)
     path = folder / (uuid.uuid4().hex + '.png')
     picture = bpy.data.images.new('BlendRelay look', wide * 3, tall * 2, alpha=False)
     try:
-        picture.pixels.foreach_set(numpy.ascontiguousarray(sheet).ravel())
+        picture.pixels.foreach_set(sheet)
+        final = around_sheet_size(max_dimension)
+        if tuple(picture.size) != final:
+            picture.scale(*final)  # Within the size asked for, however small.
         picture.filepath_raw = str(path)
         picture.file_format = 'PNG'
         picture.save()
@@ -852,7 +1098,7 @@ def _around(root, max_dimension, only):
             path, mime_type = jpg_path, 'image/jpeg'
     return dict(image_path=str(path), mime_type=mime_type, bytes=path.stat().st_size, path=str(path), view='around',
                 views=list(AROUND), layout='two rows of three, in this order from the top left',
-                brightness=round(float(sheet[::3, ::3, :3].mean()), 3))
+                brightness=_mean_brightness(sheet))
 
 
 def screenshot(root, context=None, max_dimension=512, view='viewport', only=None):
@@ -869,9 +1115,8 @@ def screenshot(root, context=None, max_dimension=512, view='viewport', only=None
         return _screenshot(root, context, max_dimension, view)
 
 
-def _screenshot(root, context, max_dimension, view):
-    if view == 'camera' and bpy.context.scene.camera is None:
-        raise RuntimeError('The scene has no camera; add one or capture the viewport')
+def _viewport_area(context):
+    """The 3D Viewport to capture, with its window and main region."""
     area = (getattr(context, 'area', None)
             if context and getattr(context, 'area', None) and context.area.type == 'VIEW_3D'
             else None)
@@ -879,7 +1124,7 @@ def _screenshot(root, context, max_dimension, view):
         area = next((a for w in bpy.context.window_manager.windows
                      for a in w.screen.areas if a.type == 'VIEW_3D'), None)
     if area is None:
-        raise RuntimeError('Open a 3D Viewport for a screenshot')
+        raise RuntimeError("Open a 3D Viewport for a screenshot, or use view='camera'")
     window = (getattr(context, 'window', None)
               if context and getattr(context, 'window', None)
               and area in list(context.window.screen.areas) else None)
@@ -890,6 +1135,16 @@ def _screenshot(root, context, max_dimension, view):
               and context.region.type == 'WINDOW' else None)
     if region is None:
         region = next(r for r in area.regions if r.type == 'WINDOW')
+    return area, window, region
+
+
+def _screenshot(root, context, max_dimension, view):
+    if view == 'camera' and bpy.context.scene.camera is None:
+        raise RuntimeError('The scene has no camera; add one or capture the viewport')
+    area = window = region = None
+    if view == 'viewport':
+        # A camera preview is a render and needs no editor; only the viewport capture does.
+        area, window, region = _viewport_area(context)
     scene = bpy.context.scene
     r = scene.render
     old = (r.filepath, r.resolution_x, r.resolution_y,
@@ -897,9 +1152,10 @@ def _screenshot(root, context, max_dimension, view):
     path = _capture_dir(root) / (uuid.uuid4().hex + '.png')
     try:
         max_dim = max(128, min(1920, int(max_dimension)))
-        rw, rh = max(1, region.width), max(1, region.height)
         if view == 'camera':
             rw, rh = max(1, old[1]), max(1, old[2])
+        else:
+            rw, rh = max(1, region.width), max(1, region.height)
         if rw >= rh:
             r.resolution_x = max_dim
             r.resolution_y = max(1, round(max_dim * rh / rw))

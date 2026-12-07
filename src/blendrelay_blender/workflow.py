@@ -156,6 +156,22 @@ def organic_rules(prompt):
     return ORGANIC_RULES if re.search(ORGANIC, prompt or '', re.I) else ''
 
 
+def blender_rule(version=None):
+    """What differs between the Blender versions BlendRelay supports, for the running one."""
+    if version is None:
+        try:
+            import bpy
+            version = tuple(bpy.app.version)
+        except (ImportError, AttributeError):
+            version = (5, 0, 0)
+    if version >= (5, 0, 0):
+        return ("This is Blender 5: actions are layered, so reach keyframes through action.layers[0].strips[0].channelbags "
+                "(each has fcurves) instead of action.fcurves, or set values and call keyframe_insert; "
+                "the render engine is 'BLENDER_EEVEE'; do not put a volume on the world.")
+    return ("This is Blender 4: set values and call keyframe_insert to animate; the EEVEE render engine is "
+            "'BLENDER_EEVEE_NEXT' (there is no 'BLENDER_EEVEE'); do not put a volume on the world.")
+
+
 def instructions(mode, instance, edit_mode, visual, only_selected, max_mcp_calls=40,
                  max_edit_attempts=10, max_job_polls=20, resource_mode="FULL_BUILD",
                  quality="HIGH", verification_passes=2, autonomous=False):
@@ -181,7 +197,7 @@ TASK STRATEGY:
 {quality_rule}
 Before editing, derive a compact internal brief containing the requested result, scope, dependencies, constraints, exclusions and acceptance checks. Do not spend a tool call reporting it.
 {PROGRESS_RULE}
-This is Blender 5: actions are layered, so reach keyframes through action.layers[0].strips[0].channelbags (each has fcurves) instead of action.fcurves, or set values and call keyframe_insert; the render engine is 'BLENDER_EEVEE'; do not put a volume on the world. Use typed inspection and edit tools when they fit. Use execute_blender_python freely for Blender capabilities that do not have a typed tool. Return compact structured results rather than source or datablock dumps.
+{blender_rule()} Use typed inspection and edit tools when they fit. Use execute_blender_python freely for Blender capabilities that do not have a typed tool. Return compact structured results rather than source or datablock dumps.
 {permission}
 
 Use supplied selection, sketches, target regions and reference images directly. Do not repeatedly inspect unchanged or empty data. Do not search logs, wrapper files, add-on source or the run environment while working in Blender.

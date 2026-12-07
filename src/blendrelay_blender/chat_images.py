@@ -47,11 +47,11 @@ def _display(buffer, count):
     """Scene-linear float pixels (EXR, HDR) as display values."""
     try:
         import numpy
-    except ImportError:
+        pixels = numpy.frombuffer(buffer, dtype=numpy.float32, count=count).reshape(-1, 4).copy()
+        pixels[:, :3] = numpy.clip(pixels[:, :3], 0.0, 1.0) ** (1 / 2.2)
+        return gpu.types.Buffer('FLOAT', count, pixels.reshape(-1))
+    except Exception:  # No NumPy, or an incomplete copy from another add-on: shown as stored.
         return buffer
-    pixels = numpy.frombuffer(buffer, dtype=numpy.float32, count=count).reshape(-1, 4).copy()
-    pixels[:, :3] = numpy.clip(pixels[:, :3], 0.0, 1.0) ** (1 / 2.2)
-    return gpu.types.Buffer('FLOAT', count, pixels.reshape(-1))
 
 
 def _read(path):
