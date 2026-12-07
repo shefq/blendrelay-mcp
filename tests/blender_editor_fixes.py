@@ -95,7 +95,7 @@ assert ui.scene_changed_since(dict(job, workspace_id=scene_b)) == ''
 assert ui.scene_changed_since(dict(job, workspace_id=None)) == '', 'jobs from an older runtime still run'
 ui.received({'result': {'command': job}})
 ack = ui.STATE['ack']
-assert ack['error'] and 'no longer open' in ack['error'] and ack['result'] is None, ack
+assert ack['error'] and 'no longer open' in ack['error'] and ack['result'] == {'refused': True}, ack
 assert mesh_names() == ['Sphere'], mesh_names()
 ui.STATE['ack'] = None
 print('[editor-fixes] 1. job for another scene refused:', ack['error'][:70], flush=True)
@@ -257,9 +257,12 @@ def deliver(run_id, name):
                workspace_id=scene_a, agent_run_id=run_id,
                arguments={'code': f'import bpy\nbpy.ops.mesh.primitive_cone_add()\nbpy.context.object.name = {name!r}'})
     ui.received({'result': {'command': job}})
-    error = ui.STATE['ack']['error'] or ''
+    acks.append(ui.STATE['ack'])
     ui.STATE['ack'] = None
-    return error
+    return acks[-1]['error'] or ''
+
+
+acks = []
 
 
 note = 'changes it made since the file was last saved are gone'
@@ -274,11 +277,14 @@ for verify in (True, False):
     meshes = mesh_names()
     error = deliver(run_id, f'Late{verify}')
     assert 'opened again' in error and mesh_names() == meshes, (error, mesh_names())
+    # Marked, so the runtime lets the ID be asked again: nothing was changed.
+    assert acks[-1]['result'] == {'refused': True}, acks[-1]
     assert run_id not in ui.STATE['stopped_runs']
 print('[editor-fixes] 2e. Revert as the agent exits: no repair pass, no checkpoint, a note in the chat, '
       'its queued edit refused', flush=True)
 # A request without a run (another MCP client while no task runs) still runs.
 assert deliver(None, 'Free') == '' and 'Free' in mesh_names(), mesh_names()
+assert not (acks[-1]['result'] or {}).get('refused'), 'a job carried out is never marked refused'
 # An ordinary finish still checks and saves, and a marker left by another run does not count.
 ui.STATE['reopened_run'] = 'another-run'
 passes, made = finish('run-plain-1', True, revert=False)

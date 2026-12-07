@@ -1462,6 +1462,10 @@ def set_online(online):
         redraw()
 
 
+class Refused(RuntimeError):
+    """A job Blender would not carry out (see scene_changed_since); nothing was changed."""
+
+
 def scene_changed_since(job):
     """Why `job` must not run here: '' while the scene it was meant for is still the one open.
 
@@ -1506,7 +1510,7 @@ def received(response):
         try:
             wrong_scene = scene_changed_since(job)
             if wrong_scene:
-                raise RuntimeError(wrong_scene)
+                raise Refused(wrong_scene)
             STATE['in_job'] = True  # A file this job opens (a restore) stays the run's own.
             try:
                 result = general.run(STATE['root'], job)
@@ -1524,7 +1528,9 @@ def received(response):
                 summary = str(result)[:120] if result else 'Done'
                 print(f"[BlendRelay Bridge] ✔ Job '{action}' completed: {summary}", flush=True)
         except Exception as e:
-            result = None
+            # A refused job changed nothing: the runtime then lets the same ID be asked again,
+            # where a retry of anything else gets this answer back, never the edit made twice.
+            result = {'refused': True} if isinstance(e, Refused) else None
             error = str(e)
             if job_of_this_run(job):
                 agent_permissions.record_job_outcome(STATE, action, op_id, error)
