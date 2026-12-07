@@ -193,9 +193,13 @@ class Bridge:
         if path.exists():
             old = self._job(operation_id)
             # Agents reuse readable IDs ("spray_inspect_01") across runs. A finished
-            # job from another Blender session cannot be a retry of this request,
-            # so its ID is free again; within one session the guard still applies.
-            stale = old.get('instance_id') != instance_id and old.get('status') in TERMINAL_STATUSES
+            # job from another Blender session, or from another add-on run, cannot be a
+            # retry of this request, so its ID is free again: a new run must never be
+            # handed an old run's result, such as "This task was stopped". Within one
+            # session and run the guard still applies.
+            stale = old.get('status') in TERMINAL_STATUSES and (
+                old.get('instance_id') != instance_id
+                or old.get('agent_run_id') != session.get('agent_run_id'))
             if old['fingerprint'] != fingerprint and not stale:
                 raise DomainError('ID_REUSED', 'Operation ID was already used with different arguments '
                                   'in this Blender session; choose a new operation_id')

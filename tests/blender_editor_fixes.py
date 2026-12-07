@@ -294,6 +294,27 @@ assert 'run-restored' not in ui.STATE['reopened_runs'] and deliver('run-restored
 assert 'AfterRestore' in mesh_names(), mesh_names()
 print('[editor-fixes] 2e. an ordinary finish and a restore of the run\'s own still check and save', flush=True)
 
+# ── 2f. An error while finishing a run never stops the bridge's timer ───────────
+real_here, real_check = ui.run_is_here, ui.check_codex
+def broken(*args):
+    raise TypeError('this scene is linked and cannot be edited')
+before = len(general.versions(str(root)))
+finished_run(scene_a, verify=True)
+passes = []
+ui.run_is_here, ui.start_agent = broken, (lambda *args, **kwargs: passes.append(kwargs))
+try:
+    ui.check_agent()  # Not knowing the scene, it does nothing in it, and the run is still finished.
+finally:
+    ui.run_is_here, ui.start_agent = real_here, real_start
+assert ui.STATE['agent_process'] is None and not passes and len(general.versions(str(root))) == before
+ui.check_codex = broken
+connection, ui.STATE['connection'], ui.STATE['last_poll'] = ui.STATE['connection'], None, time.monotonic()
+try:
+    assert ui.timer() == .05, 'the timer must keep running'
+finally:
+    ui.check_codex, ui.STATE['connection'] = real_check, connection
+print('[editor-fixes] 2f. an error while finishing a run is reported; the timer goes on', flush=True)
+
 # ── 3. A turn still open when the scene changes ends in its own chat ──────────
 open_file(path_a)
 ai_editor._sync_chat(bpy.context.scene)

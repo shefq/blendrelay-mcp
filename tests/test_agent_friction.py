@@ -155,6 +155,28 @@ class OperationIdReuseTests(unittest.TestCase):
             job = service.dispatch('blender.submit', {'operation_id': 'spray_inspect_01', 'action': 'inspect', 'instance_id': 'new'})
             self.assertEqual((job['instance_id'], job['status']), ('new', 'queued'))
 
+    def test_finished_id_from_another_run_is_reusable(self):
+        # A stopped run's request was refused; the next run asks the same, under the same ID.
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(tmp)
+            service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': 'run-1'})
+            service.dispatch('blender.submit', {'operation_id': 'inspect_01', 'action': 'inspect', 'instance_id': 'b'})
+            service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': 'run-1'})
+            service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': 'inspect_01',
+                                             'error': 'This task was stopped, so its requests are not carried out.'})
+            # The same run asking again still gets its own answer back.
+            again = service.dispatch('blender.submit', {'operation_id': 'inspect_01', 'action': 'inspect', 'instance_id': 'b'})
+            self.assertEqual((again['status'], again['agent_run_id']), ('failed', 'run-1'))
+            service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': 'run-2'})
+            job = service.dispatch('blender.submit', {'operation_id': 'inspect_01', 'action': 'inspect', 'instance_id': 'b'})
+            self.assertEqual((job['status'], job['agent_run_id'], job.get('error')), ('queued', 'run-2', None))
+            # A request with no run (another MCP client) is a different requester too.
+            service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': 'run-2'})
+            service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': 'inspect_01', 'result': {'ok': 1}})
+            service.dispatch('blender.poll', {'instance_id': 'b'})
+            job = service.dispatch('blender.submit', {'operation_id': 'inspect_01', 'action': 'inspect', 'instance_id': 'b'})
+            self.assertEqual((job['status'], job['agent_run_id']), ('queued', None))
+
     def test_same_session_reuse_with_new_arguments_is_still_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = Service(tmp)

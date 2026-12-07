@@ -1349,7 +1349,14 @@ def check_agent():
     # own file no longer holds what it changed since the last save.
     reopened=bool(run_id) and STATE.get('reopened_run') == run_id
     STATE['reopened_run']=None
-    own_scene=run_is_here() and not reopened
+    try:
+        here=run_is_here()
+    except Exception as error:
+        # Telling the scene apart can write its identity, which a linked scene refuses. Not
+        # knowing, nothing is done in it; the run is still finished, not retried every tick.
+        print(f'[BlendRelay] Could not tell whether the task\'s scene is open: {error}', flush=True)
+        here=False
+    own_scene=here and not reopened
     own_chat=ai_editor.shown_chat() == run_scene
     def tell(text, kind):
         if own_chat:
@@ -1405,7 +1412,7 @@ def check_agent():
             ]
             message = clean_lines[-1] if clean_lines else 'Completed'
         STATE['status'] = f'{agent_name} finished' + (f': {message[:200]}' if message else '')
-        if reopened and run_is_here():
+        if reopened and here:
             STATE['status'] = f'{agent_name} finished, but the file was opened again; no check or checkpoint was made'
         elif not own_scene:
             STATE['status'] = f'{agent_name} finished in another scene; no check or checkpoint was made here'
@@ -1537,7 +1544,11 @@ def timer():
     if STATE.get('need_redraw'):
         STATE['need_redraw'] = False
         redraw()
-    check_codex()
+    try:
+        check_codex()
+    except Exception as error:
+        # A timer whose callback raises is removed by Blender, and the bridge would stop polling.
+        print(f'[BlendRelay] Could not finish the task that ended: {error}', flush=True)
     try:
         stop_run_if_scene_changed()
     except Exception as error:
