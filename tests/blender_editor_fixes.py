@@ -93,9 +93,10 @@ job = dict(operation_id='for-a', instance_id=ui.STATE['instance'], action='execu
 assert ui.scene_changed_since(job), 'scene B is open: the job for A must be refused'
 assert ui.scene_changed_since(dict(job, workspace_id=scene_b)) == ''
 assert ui.scene_changed_since(dict(job, workspace_id=None)) == '', 'jobs from an older runtime still run'
-ui.received({'result': {'command': job}})
+ui.received({'result': {'command': dict(job, ack_id='ack-for-a')}})
 ack = ui.STATE['ack']
 assert ack['error'] and 'no longer open' in ack['error'] and ack['result'] == {'refused': True}, ack
+assert ack['ack_id'] == 'ack-for-a', ack
 assert mesh_names() == ['Sphere'], mesh_names()
 ui.STATE['ack'] = None
 print('[editor-fixes] 1. job for another scene refused:', ack['error'][:70], flush=True)
@@ -258,6 +259,7 @@ def deliver(run_id, name):
                arguments={'code': f'import bpy\nbpy.ops.mesh.primitive_cone_add()\nbpy.context.object.name = {name!r}'})
     ui.received({'result': {'command': job}})
     acks.append(ui.STATE['ack'])
+    assert 'ack_id' not in acks[-1], 'older runtimes do not accept acknowledgement IDs'
     ui.STATE['ack'] = None
     return acks[-1]['error'] or ''
 

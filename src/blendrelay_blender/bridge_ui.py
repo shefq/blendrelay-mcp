@@ -1537,7 +1537,10 @@ def received(response):
             print(f"[BlendRelay Bridge] ❌ Exception in job '{action}': {e}", flush=True)
         if IMAGE_PATHS_FEATURE not in STATE.get('runtime_features', ()):
             result = inline_images(result)  # older runtime/gateway reads embedded images only
-        STATE['ack'] = bounded_ack(dict(instance_id=STATE['instance'], operation_id=job['operation_id'], result=result, error=error))
+        ack = dict(instance_id=STATE['instance'], operation_id=job['operation_id'], result=result, error=error)
+        if 'ack_id' in job:
+            ack['ack_id'] = job['ack_id']
+        STATE['ack'] = bounded_ack(ack)
         STATE['ack_attempts'] = 0
         STATE['status'] = 'Edit failed · inspect version history' if error else 'Connected · operation finished'
         refresh_versions()

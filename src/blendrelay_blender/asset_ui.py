@@ -37,7 +37,7 @@ def poll_fields(scene):
     from .general import workspace_id
     return dict(asset_policy=asdict(policy(scene)),asset_scene=scene_key(scene),workspace_id=workspace_id(scene, getattr(scene, 'blendrelay_runtime_dir', None)),
                 allow_python_execution=autonomous or bool(getattr(scene,'blendrelay_allow_python_execution',True)),
-                agent_run_id=run_id,
+                agent_run_id=run_id,job_ack_ids=True,
                 mcp_call_limit=limits['initial_calls'],edit_attempt_limit=limits['initial_edits'],
                 job_poll_limit=limits['polls_per_job'],max_mcp_calls=limits['max_calls'],
                 max_edit_attempts=limits['max_edits'],auto_extend=limits['auto_extend'])

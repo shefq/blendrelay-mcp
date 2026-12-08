@@ -160,8 +160,9 @@ class OperationIdReuseTests(unittest.TestCase):
         service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': run, 'allow_python_execution': True})
         job = service.dispatch('blender.submit', {'operation_id': op, 'action': 'execute', 'instance_id': 'b',
                                                   'arguments': {'code': 'make_anchor()'}})
-        service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': run, 'allow_python_execution': True})
-        service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': op, **ack})
+        command = service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': run,
+                                                     'allow_python_execution': True, 'job_ack_ids': True})['command']
+        service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': op, 'ack_id': command['ack_id'], **ack})
         return job
 
     def test_completed_edit_retried_after_its_run_ends_is_not_made_again(self):
@@ -198,6 +199,48 @@ class OperationIdReuseTests(unittest.TestCase):
             self.run_job(service, 'other_01', 'run-2', result={'refused': True}, error='The scene is no longer open.')
             job = service.dispatch('blender.submit', {'operation_id': 'other_01', 'action': 'inspect', 'instance_id': 'b'})
             self.assertEqual(job['status'], 'queued')
+
+    def test_delayed_refusal_ack_does_not_change_a_replacement_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(tmp)
+            request = {'instance_id': 'b', 'operation_id': 'anchor', 'action': 'inspect'}
+            poll = {'instance_id': 'b', 'agent_run_id': 'run-1', 'job_ack_ids': True}
+            service.dispatch('blender.poll', poll)
+            service.dispatch('blender.submit', request)
+            first = service.dispatch('blender.poll', poll)['command']
+            refused = {'instance_id': 'b', 'operation_id': 'anchor', 'ack_id': first['ack_id'],
+                       'result': {'refused': True}, 'error': 'The file is no longer open.'}
+            service.dispatch('blender.ack', refused)  # The runtime saved it, but the response was lost.
+            poll['agent_run_id'] = 'run-2'
+            service.dispatch('blender.poll', poll)
+            self.assertEqual(service.dispatch('blender.submit', request)['status'], 'queued')
+            self.assertTrue(service.dispatch('blender.ack', refused)['ignored'])
+            replacement = service.dispatch('blender.poll', poll)['command']
+            self.assertNotEqual(first['ack_id'], replacement['ack_id'])
+            self.assertTrue(service.dispatch('blender.ack', refused)['ignored'])
+            self.assertEqual(service.dispatch('blender.job', {'operation_id': 'anchor'})['status'], 'running')
+            finished = service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': 'anchor',
+                                                       'ack_id': replacement['ack_id'], 'result': {'objects': 1}})
+            self.assertEqual(finished['status'], 'complete')
+            receipt = service.dispatch('blender.ack', refused)
+            self.assertTrue(receipt['ignored'])
+            self.assertEqual(service.dispatch('blender.submit', request)['result'], {'objects': 1})
+
+    def test_legacy_refusal_requires_a_fresh_operation_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(tmp)
+            request = {'instance_id': 'b', 'operation_id': 'anchor', 'action': 'inspect'}
+            poll = {'instance_id': 'b'}
+            service.dispatch('blender.poll', poll)
+            service.dispatch('blender.submit', request)
+            first = service.dispatch('blender.poll', poll)['command']
+            self.assertNotIn('ack_id', first)
+            service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': 'anchor',
+                                             'result': {'refused': True}, 'error': 'The file is no longer open.'})
+            with self.assertRaises(BlendRelayError) as caught:
+                service.dispatch('blender.submit', request)
+            self.assertEqual(caught.exception.code, 'ID_REUSED')
+            self.assertEqual(service.dispatch('blender.submit', dict(request, operation_id='anchor-2'))['status'], 'queued')
 
     def test_same_session_reuse_with_new_arguments_is_still_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

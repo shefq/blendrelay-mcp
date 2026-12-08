@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 import time
-from blendrelay_runtime.errors import DomainError
+from blendrelay_runtime.errors import DomainError, uid
 from blendrelay_blender.version import VERSION
 
 LIVE_SESSION_SECONDS = 90
@@ -78,7 +78,7 @@ class Bridge:
     def rpc_blender_poll(self, instance_id, scene_name='', filepath='', selection=None, version=VERSION,
                          asset_policy=None, asset_scene=None, workspace_id=None, allow_python_execution=None,
                          agent_run_id=None, mcp_call_limit=40, edit_attempt_limit=10, job_poll_limit=20,
-                         max_mcp_calls=120, max_edit_attempts=30, auto_extend=True, **kwargs):
+                         max_mcp_calls=120, max_edit_attempts=30, auto_extend=True, job_ack_ids=False, **kwargs):
         if not isinstance(instance_id, str) or not instance_id:
             raise DomainError('INVALID_INSTANCE', 'Instance ID is required')
         previous = self.blender_sessions.get(instance_id, {})
@@ -103,6 +103,8 @@ class Bridge:
         for path, job in sorted(self._jobs(), key=lambda item: item[0].stat().st_mtime_ns):
             if job['instance_id'] == instance_id and job['status'] == 'queued':
                 job['status'] = 'running'
+                if job_ack_ids:
+                    job['ack_id'] = uid('ack')
                 self._write_job(job)
                 return {'command': job, 'features': RUNTIME_FEATURES}
         return {'command': None, 'features': RUNTIME_FEATURES}
@@ -200,7 +202,11 @@ class Bridge:
             # changed nothing, so asking again is a new request, not an old answer.
             refused = (old.get('status') == 'failed' and isinstance(old.get('result'), dict)
                        and old['result'].get('refused') is True)
-            stale = refused or (old.get('instance_id') != instance_id and old.get('status') in TERMINAL_STATUSES)
+            another_instance = old.get('instance_id') != instance_id
+            # A legacy acknowledgement has no ID to distinguish it from a replacement's reply.
+            if refused and not another_instance and not old.get('ack_id'):
+                raise DomainError('ID_REUSED', 'This operation was refused. Submit it with a new operation_id.')
+            stale = refused or (another_instance and old.get('status') in TERMINAL_STATUSES)
             if old['fingerprint'] != fingerprint and not stale:
                 raise DomainError('ID_REUSED', 'Operation ID was already used with different arguments '
                                   'in this Blender session; choose a new operation_id')
@@ -224,10 +230,14 @@ class Bridge:
             self._write_job(job)
         return {'operation_id': operation_id, 'status': job['status']}
 
-    def rpc_blender_ack(self, instance_id, operation_id, result=None, error=None):
+    def rpc_blender_ack(self, instance_id, operation_id, result=None, error=None, ack_id=None):
         job = self._job(operation_id)
         if job['instance_id'] != instance_id:
             raise DomainError('WRONG_INSTANCE', 'Job belongs to another Blender instance')
+        # The reply to an earlier acknowledgement may have been lost on disconnect. Let
+        # Blender clear that pending reply without changing a replacement job with the same ID.
+        if job['status'] == 'queued' or ack_id != job.get('ack_id'):
+            return {'operation_id': operation_id, 'status': job['status'], 'ignored': True}
         if job['status'] in ('complete', 'failed'):
             return job
         job.update(status='failed' if error else 'complete', result=result, error=error)
