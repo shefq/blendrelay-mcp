@@ -6,7 +6,9 @@ BlendRelay MCP brings AI 3D modeling and text-to-Blender workflows into Blender 
 
 [Visit the BlendRelay website](https://shefq.github.io/blendrelay-mcp/) · [Watch Demo](https://www.youtube.com/watch?v=AaTDT457A3U) · [Install from PyPI](https://pypi.org/project/blendrelay-mcp/) · [⭐ Star on GitHub](https://github.com/shefq/blendrelay-mcp)
 
-[![Watch demo: Build, Rig & Animate a Dragon in Blender | BlendRelay MCP](https://raw.githubusercontent.com/shefq/blendrelay-mcp/main/docs/images/blendrelay-youtube-demo.jpg)](https://www.youtube.com/watch?v=AaTDT457A3U)
+[![BlendRelay AI Editor showing a teal desk lamp in the Blender viewport, the prompt, and a six-view inspection of the model](docs/images/blendrelay-ai-editor.webp)](docs/images/blendrelay-ai-editor.webp)
+
+[![Watch the BlendRelay demo on YouTube to see a dragon built, rigged, and animated in Blender](docs/images/blendrelay-youtube-demo.jpg)](https://www.youtube.com/watch?v=AaTDT457A3U)
 
 > ⭐ **Enjoying BlendRelay MCP?** If this project helps your workflow, please consider [giving it a star on GitHub](https://github.com/shefq/blendrelay-mcp) — it helps more 3D creators and developers discover the tool!
 
