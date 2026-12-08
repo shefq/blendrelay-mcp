@@ -95,3 +95,8 @@ def smooth(obj, angle_degrees=30):
         if hasattr(obj.data,'set_sharp_from_angle'):
             obj.data.set_sharp_from_angle(angle=math.radians(angle_degrees))
     return obj
+
+
+# Recipes for living and natural shapes are part of the same `br` namespace.
+from .organic import (natural_material, blob, skin_body, fuse, paint, surface_at, rock, terrain, height_at, tree, bush,  # noqa: E402,F401
+                      grass, scatter, forest, eyes, mouth, line_on, spikes, daylight, check, sculpt, tint, quads, unwrap, rig)

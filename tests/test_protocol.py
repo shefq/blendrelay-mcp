@@ -43,7 +43,13 @@ class ProtocolTests(unittest.TestCase):
 
     def test_current_protocol_discovery(self):
         result=handle({'method':'server/discover','params':{}},None)
-        self.assertEqual(result['protocolVersion'],'2026-07-28')
+        self.assertEqual(result['resultType'],'complete')
+        self.assertEqual(result['supportedVersions'],['2026-07-28'])
+        self.assertNotIn('protocolVersion',result)
+        self.assertNotIn('serverInfo',result)
+        self.assertEqual(result['_meta']['io.modelcontextprotocol/serverInfo']['name'],'blendrelay-mcp')
+        self.assertIn('ttlMs',result)
+        self.assertIn(result['cacheScope'],('public','private'))
         self.assertIn('io.modelcontextprotocol/tasks',result['capabilities']['extensions'])
 
     def test_strict_tool_schema_rejects_unknown_fields(self):

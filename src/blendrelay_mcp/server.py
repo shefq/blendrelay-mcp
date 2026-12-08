@@ -88,8 +88,14 @@ tool('mesh_edit','Edit Selected Mesh','blender.submit','Run one validated operat
      ('operation',),action='mesh_edit',destructive=True,output=JOB_OUTPUT,task=True)
 tool('validate_mesh_selection','Validate Selected Mesh','blender.submit','Check selected or named meshes for common geometry defects.',
      {**CONTROL,'names':{'type':'array','items':SHORT,'maxItems':50}},action='validate_selection',read=True,output=JOB_OUTPUT,task=True)
-tool('capture_viewport','Capture Blender Viewport','blender.submit','Capture a bounded viewport image for visual verification.',
-     {**CONTROL,'max_dimension':{'type':'integer','minimum':128,'maximum':2048}},action='screenshot',read=True,output=JOB_OUTPUT,task=True)
+tool('capture_viewport','Capture Blender Viewport','blender.submit',
+     'Capture an image for visual verification: the 3D viewport as shown; with view="camera" a quick render through the scene '
+     'camera (the look of the final picture, with lights, sky and mist); with view="around" six views around the subject in one '
+     'image (front, front right, back right, back, left, above), lit by a light of its own. `only` shows the named objects alone. '
+     'The result includes the mean brightness.',
+     {**CONTROL,'max_dimension':{'type':'integer','minimum':128,'maximum':2048},'view':{'enum':['viewport','camera','around']},
+      'only':{'type':'array','items':SHORT,'maxItems':50}},
+     action='screenshot',read=True,output=JOB_OUTPUT,task=True)
 tool('capture_focused_view','Capture Focused View','blender.submit',
      'Capture one or more dependable framed camera views of target objects with evaluated bounds, occlusion diagnostics, and optional matrix replay.',
      {**CONTROL,
@@ -105,8 +111,9 @@ tool('capture_focused_view','Capture Focused View','blender.submit',
       'lens_mm':{'type':'number','minimum':5,'maximum':500},
       'cycles_samples':{'type':'integer','minimum':1,'maximum':512}},
      ('target_objects',),action='capture_focused_view',read=True,output=JOB_OUTPUT,task=True)
-tool('execute_blender_python','Execute Blender Python','blender.submit','Execute arbitrary Python inside Blender. The namespace includes bpy, mathutils, and br helpers for collection, material, assign, cube, cylinder, area_light, camera, look_at, world, and smooth. Requires scene authorization.',
-     {**CONTROL,'code':{'type':'string','minLength':1,'maxLength':524288},'label':{'type':'string','maxLength':120},'save_checkpoint':BOOL},
+tool('execute_blender_python','Execute Blender Python','blender.submit','Execute arbitrary Python inside Blender. The namespace includes bpy, mathutils, and br helpers for collection, material, assign, cube, cylinder, area_light, camera, look_at, world, and smooth, and br recipes for natural shapes: blob, skin_body and fuse make one continuous surface for a creature or character, paint colours a region of it with a clean edge and tint with a soft one, sculpt swells, hollows, pushes, smooths or pinches part of it like a brush, quads rebuilds it light and even, unwrap gives it UVs, rig gives it a weighted skeleton, surface_at finds where to seat small parts on it, natural_material gives fur, skin, bark, leaf, moss and rock surfaces, eyes, mouth, line_on and spikes add the details of a face and body, tree, forest, bush, grass, scatter, rock, terrain and height_at make plants and ground, daylight sets sun, sky and mist, and check measures floating parts and the weight of the scene. Requires scene authorization.',
+     {**CONTROL,'code':{'type':'string','minLength':1,'maxLength':524288},'label':{'type':'string','maxLength':120},'save_checkpoint':BOOL,
+      'look':{'enum':['viewport','camera','around'],'description':'Return a picture with the result, in the same step: the viewport, a quick render through the scene camera, or six views around the subject in one image. Use it in place of a separate capture call.'},'look_only':{'type':'array','items':SHORT,'maxItems':50,'description':'Objects to show alone in that picture.'},},
      ('code',),action='execute',destructive=True,output=JOB_OUTPUT,task=True)
 tool('build_scene_batch','Build Scene Batch','blender.submit','Create common objects, materials, lights, cameras and world settings in one strict batch. Use Python for custom geometry.',
      {**CONTROL,'label':SHORT,'operations':{'type':'array','minItems':1,'maxItems':500,'items':obj({
@@ -374,7 +381,11 @@ def capabilities(protocol=LATEST_PROTOCOL):
     if protocol in LEGACY_PROTOCOLS:result['tasks']={'list':{},'cancel':{},'requests':{'tools':{'call':{}}}}
     else:result['extensions']={'io.modelcontextprotocol/tasks':{'version':'2026-07-28'}}
     return result
-def discover():return {'protocolVersion':LATEST_PROTOCOL,'serverInfo':SERVER_INFO,'capabilities':capabilities(),'instructions':INSTRUCTIONS}
+def discover():
+    # The 2026-07-28 DiscoverResult: supportedVersions, not protocolVersion, and serverInfo in _meta. A reply shaped
+    # like an initialize result makes current clients (Codex) reject the handshake and drop every tool.
+    return {'resultType':'complete','supportedVersions':[LATEST_PROTOCOL],'capabilities':capabilities(),'instructions':INSTRUCTIONS,
+            'ttlMs':300000,'cacheScope':'public','_meta':{'io.modelcontextprotocol/serverInfo':SERVER_INFO}}
 
 def handle(message,client):
     method=message.get('method');params=message.get('params') or {}

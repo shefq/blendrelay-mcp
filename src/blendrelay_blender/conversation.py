@@ -18,6 +18,15 @@ def save(path, backend, identifier):
     tmp.replace(path)
 
 
+def replace(path, value):
+    """Set every backend's conversation at once (an earlier chat was opened, or a new one started)."""
+    path=Path(path)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp=path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({str(key):item for key,item in dict(value or {}).items() if item}),encoding='utf8')
+    tmp.replace(path)
+
+
 def event_id(line):
     try: data=json.loads(line)
     except ValueError: return None

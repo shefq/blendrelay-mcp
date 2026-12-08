@@ -7,6 +7,9 @@ from contextlib import nullcontext
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import bpy
 from blendrelay_blender import general, register, unregister
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from blender_isolation import isolate
+isolate()  # Never read or write the user's saved agent, models or HUD layout.
 
 test_root = Path(__file__).resolve().parents[1] / '.test-output'
 test_root.mkdir(exist_ok=True)

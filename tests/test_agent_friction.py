@@ -155,6 +155,50 @@ class OperationIdReuseTests(unittest.TestCase):
             job = service.dispatch('blender.submit', {'operation_id': 'spray_inspect_01', 'action': 'inspect', 'instance_id': 'new'})
             self.assertEqual((job['instance_id'], job['status']), ('new', 'queued'))
 
+    def run_job(self, service, op, run, **ack):
+        """Submit `op` during `run` (None: no add-on run), let Blender pick it up and answer."""
+        service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': run, 'allow_python_execution': True})
+        job = service.dispatch('blender.submit', {'operation_id': op, 'action': 'execute', 'instance_id': 'b',
+                                                  'arguments': {'code': 'make_anchor()'}})
+        service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': run, 'allow_python_execution': True})
+        service.dispatch('blender.ack', {'instance_id': 'b', 'operation_id': op, **ack})
+        return job
+
+    def test_completed_edit_retried_after_its_run_ends_is_not_made_again(self):
+        # Requested during a run (by its agent, or another client while it ran), retried after.
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(tmp)
+            self.run_job(service, 'anchor', 'run-1', result={'created': ['Anchor']})
+            service.dispatch('blender.poll', {'instance_id': 'b', 'allow_python_execution': True})  # The run has ended.
+            again = service.dispatch('blender.submit', {'operation_id': 'anchor', 'action': 'execute', 'instance_id': 'b',
+                                                        'arguments': {'code': 'make_anchor()'}})
+            self.assertEqual((again['status'], again['result']), ('complete', {'created': ['Anchor']}))
+            self.assertIsNone(service.dispatch('blender.poll', {'instance_id': 'b', 'allow_python_execution': True})['command'], 'queued again')
+
+    def test_failed_edit_retried_gets_its_failure_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(tmp)
+            self.run_job(service, 'anchor', 'run-1', error='NameError: make_anchor')
+            service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': 'run-2', 'allow_python_execution': True})
+            again = service.dispatch('blender.submit', {'operation_id': 'anchor', 'action': 'execute', 'instance_id': 'b',
+                                                        'arguments': {'code': 'make_anchor()'}})
+            self.assertEqual((again['status'], again['error']), ('failed', 'NameError: make_anchor'))
+
+    def test_refused_job_id_is_free_again(self):
+        # A stopped run's request was refused: nothing was changed, so asking again is new.
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(tmp)
+            self.run_job(service, 'inspect_01', 'run-1', result={'refused': True},
+                         error='This task was stopped, so its requests are not carried out.')
+            service.dispatch('blender.poll', {'instance_id': 'b', 'agent_run_id': 'run-2', 'allow_python_execution': True})
+            job = service.dispatch('blender.submit', {'operation_id': 'inspect_01', 'action': 'execute', 'instance_id': 'b',
+                                                      'arguments': {'code': 'make_anchor()'}})
+            self.assertEqual((job['status'], job['agent_run_id'], job.get('error')), ('queued', 'run-2', None))
+            # Even with other arguments: the refused request never ran.
+            self.run_job(service, 'other_01', 'run-2', result={'refused': True}, error='The scene is no longer open.')
+            job = service.dispatch('blender.submit', {'operation_id': 'other_01', 'action': 'inspect', 'instance_id': 'b'})
+            self.assertEqual(job['status'], 'queued')
+
     def test_same_session_reuse_with_new_arguments_is_still_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = Service(tmp)

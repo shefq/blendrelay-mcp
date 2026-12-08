@@ -77,6 +77,16 @@ class AgentPermissionTests(unittest.TestCase):
 
     def test_expected_edit_requires_a_completed_blender_edit(self):
         self.assertIn('without completing', agent_failure(0, expected_edit=True, successful_edits=0))
+
+    def test_an_agent_that_refuses_to_start_says_why(self):
+        refused = 'Not inside a trusted directory and --skip-git-repo-check was not specified.\n'
+        self.assertEqual(agent_failure(1, log_text=refused, agent='Codex'),
+                         'Codex could not start: Not inside a trusted directory and --skip-git-repo-check '
+                         'was not specified.')
+        self.assertEqual(agent_failure(1, log_text=''), 'Agent exited with code 1.')
+        working = '{"type":"thread.started"}\n{"type":"item.completed"}\nerror: stream closed\n'
+        self.assertEqual(agent_failure(2, log_text=working, agent='Codex'), 'Agent exited with code 2.')
+        self.assertEqual(agent_failure(3, log_text='\n'.join(f'line {n}' for n in range(40))), 'Agent exited with code 3.')
         self.assertIsNone(agent_failure(0, expected_edit=True, successful_edits=1))
 
     def test_claude_error_result_is_failure_even_with_zero_exit(self):

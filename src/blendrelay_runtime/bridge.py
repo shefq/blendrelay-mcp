@@ -194,15 +194,23 @@ class Bridge:
             old = self._job(operation_id)
             # Agents reuse readable IDs ("spray_inspect_01") across runs. A finished
             # job from another Blender session cannot be a retry of this request,
-            # so its ID is free again; within one session the guard still applies.
-            stale = old.get('instance_id') != instance_id and old.get('status') in TERMINAL_STATUSES
+            # so its ID is free again; within one session the guard still applies,
+            # and a retry gets the first result back, never the edit made twice.
+            # A job Blender refused (its scene was not open, its run was stopped)
+            # changed nothing, so asking again is a new request, not an old answer.
+            refused = (old.get('status') == 'failed' and isinstance(old.get('result'), dict)
+                       and old['result'].get('refused') is True)
+            stale = refused or (old.get('instance_id') != instance_id and old.get('status') in TERMINAL_STATUSES)
             if old['fingerprint'] != fingerprint and not stale:
                 raise DomainError('ID_REUSED', 'Operation ID was already used with different arguments '
                                   'in this Blender session; choose a new operation_id')
             if not stale:
                 return old
+        # The scene open, and the add-on's agent run going, when the request came: Blender refuses
+        # the job if another scene is open by the time it runs, or if that run was stopped.
         job = dict(operation_id=operation_id, instance_id=instance_id, action=action, arguments=arguments or {},
-                 fingerprint=fingerprint, status='queued', created_at=time.time(), poll_count=0)
+                 fingerprint=fingerprint, status='queued', created_at=time.time(), poll_count=0,
+                 workspace_id=session.get('workspace_id'), agent_run_id=session.get('agent_run_id'))
         self._write_job(job)
         return job
 
