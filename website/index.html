@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BlendRelay MCP — Open-Source Blender AI Add-on and MCP Server</title>
-  <meta name="description" content="Create, edit, rig and animate Blender scenes with AI prompts, selected objects, reference images and viewport sketches using the open-source BlendRelay MCP.">
-  <link rel="canonical" href="https://shefq.github.io/blendrelay-mcp/"><meta property="og:type" content="website"><meta property="og:site_name" content="BlendRelay MCP"><meta property="og:title" content="BlendRelay MCP — Open-Source Blender AI Add-on and MCP Server"><meta property="og:description" content="Create, edit, rig and animate Blender scenes with AI prompts, selected objects, reference images and viewport sketches using the open-source BlendRelay MCP."><meta property="og:url" content="https://shefq.github.io/blendrelay-mcp/"><meta property="og:image" content="https://shefq.github.io/blendrelay-mcp/assets/social-card.jpg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="BlendRelay MCP: create, edit, rig and animate Blender scenes with AI"><meta name="twitter:card" content="summary_large_image">
+  <title>BlendRelay MCP — Blender AI Editor and MCP Server</title>
+  <meta name="description" content="Open-source Blender AI Editor and MCP server. Generate and edit 3D scenes with live chat, viewport previews, reference images, and per-turn Undo.">
+  <link rel="canonical" href="https://shefq.github.io/blendrelay-mcp/"><meta property="og:type" content="website"><meta property="og:site_name" content="BlendRelay MCP"><meta property="og:title" content="BlendRelay MCP — Blender AI Editor and MCP Server"><meta property="og:description" content="Create and edit Blender scenes with the BlendRelay AI Editor. Follow agent steps, inspect viewport previews, and undo a turn from chat."><meta property="og:url" content="https://shefq.github.io/blendrelay-mcp/"><meta property="og:image" content="https://shefq.github.io/blendrelay-mcp/assets/social-card.jpg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="BlendRelay MCP: create, edit, rig and animate Blender scenes with AI"><meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="/blendrelay-mcp/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/blendrelay-mcp/assets/site.css">
   <script type="application/ld+json">
   {"@context":"https://schema.org","@graph":[
     {"@type":"WebSite","name":"BlendRelay MCP","url":"https://shefq.github.io/blendrelay-mcp/"},
-    {"@type":"SoftwareApplication","name":"BlendRelay MCP","applicationCategory":"MultimediaApplication","operatingSystem":"Windows, macOS, Linux","softwareRequirements":"Blender 4.5 or newer","releaseNotes":"https://github.com/shefq/blendrelay-mcp/releases","description":"Open-source Blender AI add-on and MCP server for prompt-based 3D creation, editing, rigging and animation.","url":"https://shefq.github.io/blendrelay-mcp/","downloadUrl":"https://pypi.org/project/blendrelay-mcp/","codeRepository":"https://github.com/shefq/blendrelay-mcp","license":"https://github.com/shefq/blendrelay-mcp/blob/main/LICENSE","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+    {"@type":"SoftwareApplication","name":"BlendRelay MCP","applicationCategory":"MultimediaApplication","operatingSystem":"Windows, macOS, Linux","softwareRequirements":"Blender 4.5 or newer","releaseNotes":"https://github.com/shefq/blendrelay-mcp/releases","description":"Open-source Blender AI Editor and MCP server for prompt-based 3D creation, editing, rigging and animation with local chat history and viewport previews.","url":"https://shefq.github.io/blendrelay-mcp/","downloadUrl":"https://pypi.org/project/blendrelay-mcp/","codeRepository":"https://github.com/shefq/blendrelay-mcp","license":"https://github.com/shefq/blendrelay-mcp/blob/main/LICENSE","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
   ]}
   </script>
 </head>
@@ -26,8 +26,8 @@
       <div>
         <p class="eyebrow">Open-source Blender AI workflow</p>
         <h1>Create, edit, rig, and animate Blender scenes with AI.</h1>
-        <p class="lede">BlendRelay MCP connects Blender to supported AI agents. Generate complete scenes, modify selected objects and geometry, guide changes with images or viewport sketches, then keep working with normal Blender data.</p>
-        <div class="button-row"><a class="button" href="/blendrelay-mcp/install/">Install BlendRelay</a><a class="button secondary" href="/blendrelay-mcp/examples/dragon-city/">See the dragon-city workflow</a></div>
+        <p class="lede">Chat with AI agents in Blender to build scenes, modify selected geometry, and guide edits with images or sketches. Follow the work in the BlendRelay AI Editor beside your editable scene.</p>
+        <div class="button-row"><a class="button" href="/blendrelay-mcp/install/">Install BlendRelay</a><a class="button secondary" href="#ai-editor">See the AI Editor</a></div>
         <p class="status"><span class="dot" aria-hidden="true"></span>Open source · Blender 4.5+ · Published on PyPI</p>
         <p class="os-note">Runs on Windows, macOS and Linux. <a href="/blendrelay-mcp/install/#update">Updating?</a> · <a href="https://github.com/shefq/blendrelay-mcp/releases">Release notes</a></p>
       </div>
@@ -42,6 +42,18 @@
       <div><strong>Artist-directed scope</strong>Use selections, Edit Mode geometry, references, sketches and target boxes to specify where work belongs.</div>
       <div><strong>Editable Blender output</strong>Keep named objects, collections, armatures, keyframes and scene data available for normal refinement.</div>
     </section>
+
+    <section id="ai-editor" class="section"><div class="shell">
+      <div class="section-head">
+        <h2>The Blender AI Editor</h2>
+        <p>Follow agent steps and viewport previews next to your scene. Open saved chats from History or use Undo below a response to return to the pre-turn checkpoint.</p>
+      </div>
+      <figure class="workflow-shot">
+        <a href="/blendrelay-mcp/assets/media/blendrelay-ai-editor.webp"><img src="/blendrelay-mcp/assets/media/blendrelay-ai-editor.webp" width="2200" height="1336" loading="lazy" decoding="async" alt="BlendRelay AI Editor beside a teal desk lamp in Blender, with the prompt and a six-view inspection of the model"></a>
+        <figcaption>A desk-lamp product shot with the viewport, agent chat, and six-view inspection in one workspace.</figcaption>
+      </figure>
+      <div class="button-row"><a class="button secondary" href="/blendrelay-mcp/docs/#ai-editor">Try the desk-lamp prompt</a></div>
+    </div></section>
 
     <section class="section"><div class="shell video-section">
       <div class="section-head"><div><p class="eyebrow">Watch the demo</p><h2>See a full scene built, rigged and animated.</h2></div><p>One Blender project from a city prompt to a dragon in flight: scene generation, a selected-dragon rig, a target-box prop, a sketch-guided camera fix and flight animation.</p></div>
