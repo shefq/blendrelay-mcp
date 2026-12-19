@@ -97,6 +97,92 @@ def smooth(obj, angle_degrees=30):
     return obj
 
 
+# Postconditions the helpers measured during one job; general.execute returns them in
+# progress.checks. None outside a job, so direct calls record nothing.
+_CHECKS = None
+CHECK_LIMIT = 6
+
+
+def begin_checks():
+    global _CHECKS
+    _CHECKS = []
+
+
+def record_check(entry):
+    if _CHECKS is not None:
+        _CHECKS.append(entry)
+
+
+def end_checks():
+    """{'status', 'scope', 'items', 'omitted'} for the helper checks of the job, or None."""
+    global _CHECKS
+    items, _CHECKS = _CHECKS or [], None
+    if not items:
+        return None
+    states = {item.get('status') for item in items}
+    status = 'passed' if states == {'passed'} else 'failed' if states == {'failed'} else 'partial'
+    return {'status': status, 'scope': 'br helper postconditions', 'items': items[:CHECK_LIMIT],
+            'omitted': max(0, len(items) - CHECK_LIMIT)}
+
+
+# Placement and construction helpers live in .modeling, imported on first use so that a
+# script which never calls them pays nothing. See modeling.py for each contract.
+def place_on(obj, support, gap=0.0, units='bu'):
+    from . import modeling
+    return modeling.place_on(obj, support, gap, units)
+
+
+def fit_inside(obj, guide, margin=0.0, units='bu'):
+    from . import modeling
+    return modeling.fit_inside(obj, guide, margin, units)
+
+
+def align(obj, target, axes='XYZ', anchor='CENTER', target_anchor='CENTER', offset=(0, 0, 0), units='bu'):
+    from . import modeling
+    return modeling.align(obj, target, axes, anchor, target_anchor, offset, units)
+
+
+def match_dimensions(obj, target, axes='XYZ', uniform=False):
+    from . import modeling
+    return modeling.match_dimensions(obj, target, axes, uniform)
+
+
+def distribute(objects, axis='X', gap=None, units='bu'):
+    from . import modeling
+    return modeling.distribute(objects, axis, gap, units)
+
+
+def connect_between(name, start, end, radius, vertices=16, material=None, target=None, caps=True, units='bu'):
+    from . import modeling
+    return modeling.connect_between(name, start, end, radius, vertices, material, target, caps, units)
+
+
+def pipe_along_curve(name, points, radius, resolution=12, bevel_resolution=4, smooth=True, material=None,
+                     target=None, caps=True, units='bu'):
+    from . import modeling
+    return modeling.pipe_along_curve(name, points, radius, resolution, bevel_resolution, smooth, material,
+                                     target, caps, units)
+
+
+def loft_profiles(name, rings, closed=True, caps=False, flip=False, smooth=False, material=None, target=None,
+                  units='bu'):
+    from . import modeling
+    return modeling.loft_profiles(name, rings, closed, caps, flip, smooth, material, target, units)
+
+
+def array_radial(source, count, center=(0, 0, 0), include_source=True, offset=0.0, rotate=True, target=None,
+                 units='bu'):
+    from . import modeling
+    return modeling.array_radial(source, count, center, include_source, offset, rotate, target, units)
+
+
+def validate_model(objects, *, dimensions=None, gaps=None, tolerance=1e-4, repair=False, geometry=False):
+    """Bounding-box validation of listed assembly parts; repair=True only moves failed gaps' upper parts."""
+    from . import validation
+    return validation.validate_model(objects, dimensions=dimensions, gaps=gaps, tolerance=tolerance, repair=repair,
+                                     geometry=geometry)
+
+
 # Recipes for living and natural shapes are part of the same `br` namespace.
 from .organic import (natural_material, blob, skin_body, fuse, paint, surface_at, rock, terrain, height_at, tree, bush,  # noqa: E402,F401
                       grass, scatter, forest, eyes, mouth, line_on, spikes, daylight, check, sculpt, tint, quads, unwrap, rig)

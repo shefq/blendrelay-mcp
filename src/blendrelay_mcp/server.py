@@ -59,7 +59,7 @@ CAPABILITIES_OUTPUT=obj({'product':STR,'version':STR,'protocol_version':{'type':
     'image_workflow':STR},('product','version','mcp_protocol','general_blender'))
 SOURCE_OUTPUT=obj({'source_id':ID,'path':STR,'next_step':STR},('source_id','path','next_step'))
 ARTIFACT_OUTPUT=obj({'mime_type':STR,'offset':{'type':'integer'},'eof':BOOL,
-    'total_bytes':{'type':'integer'},'note':STR},('mime_type','offset','eof','total_bytes'))
+    'total_bytes':{'type':'integer'},'next_offset':{'type':'integer'},'note':STR},('mime_type','offset','eof','total_bytes'))
 ANY_OBJECT={'$schema':'https://json-schema.org/draft/2020-12/schema','type':'object','additionalProperties':False}
 
 TOOLS={}
@@ -149,8 +149,8 @@ tool('asset_job','Read Asset Job','assets.job','Read an asynchronous asset job; 
 tool('blendrelay_get_capabilities','BlendRelay Capabilities','capabilities','Read runtime features and compatibility information.',read=True,output=CAPABILITIES_OUTPUT)
 tool('blendrelay_register_source','Register Reference Image','source.register','Copy a supported raster image from an explicitly allowed source root into the artifact store.',
      {'path':{'type':'string','minLength':1,'maxLength':32768}},('path',),destructive=True,output=SOURCE_OUTPUT)
-tool('blendrelay_read_artifact','Read BlendRelay Artifact','artifact.read','Read a generated preview or registered image from the artifact store.',
-     {'path':{'type':'string','minLength':1,'maxLength':32768}},('path',),read=True,output=ARTIFACT_OUTPUT)
+tool('blendrelay_read_artifact','Read BlendRelay Artifact','artifact.read','Read a generated preview, a registered image, or a result too large to return (text, in pages from offset).',
+     {'path':{'type':'string','minLength':1,'maxLength':32768},'offset':{'type':'integer','minimum':0}},('path',),read=True,output=ARTIFACT_OUTPUT)
 
 
 PUBLIC_TOOLS=tuple(TOOLS);ASYNC_ASSET={'search_assets','import_asset','list_cached_assets','refresh_asset_cache'}
@@ -246,10 +246,17 @@ MAX_IMAGE_BYTES=20*1024*1024
 # Agent clients cap one tool result at about 1 MiB (Codex turns anything larger into
 # truncated text), so full-size renders are sent as a smaller JPEG preview.
 MAX_INLINE_IMAGE_BYTES=700_000
+# The whole serialized tool result (its content list and structuredContent together, as
+# the client receives them) stays under this, below the ~1 MiB client cap.
+MAX_RESPONSE_BYTES=1_000_000
+# All images of one result together (multi-view captures): split evenly, with smaller
+# previews or file references for what does not fit. Base64 characters, not raw bytes.
+# tool_result lowers it further by what the result's text takes.
+MAX_RESULT_IMAGE_CHARS=900_000
 PREVIEW_SIDES=(1600,1280,1024,768)
 
-def shrink_image(data):
-    """JPEG preview under MAX_INLINE_IMAGE_BYTES, or None when Pillow is unavailable."""
+def shrink_image(data,limit=MAX_INLINE_IMAGE_BYTES):
+    """JPEG preview under `limit` bytes, or None when Pillow is unavailable or cannot reach it."""
     try:
         from io import BytesIO
         from PIL import Image
@@ -258,11 +265,11 @@ def shrink_image(data):
     try:
         with Image.open(BytesIO(data)) as source:
             image=source.convert('RGB');size=image.size
-        for side in PREVIEW_SIDES:
+        for side in (*PREVIEW_SIDES,640,512,384,256):
             for quality in (85,70):
                 preview=image.copy();preview.thumbnail((side,side))
                 out=BytesIO();preview.save(out,'JPEG',quality=quality)
-                if out.tell()<=MAX_INLINE_IMAGE_BYTES:return out.getvalue(),size,preview.size
+                if out.tell()<=limit:return out.getvalue(),size,preview.size
     except Exception:
         return None
     return None
@@ -297,6 +304,175 @@ def image_data(entry,root):
         return base64.b64encode(file.read_bytes()).decode()
     except (OSError,ValueError):return None
 
+def bounded_images(entries,root,total=MAX_RESULT_IMAGE_CHARS):
+    """Image content for one result, within `total` base64 characters across all images.
+
+    Each image gets an even share. One over its share is replaced by a smaller JPEG
+    preview, or, when that is impossible, by a reference to its file, which stays on
+    disk at full size. Returns (content, notes about changed images or [], the path of
+    each content item, in order).
+    """
+    loaded=[(entry,image_data(entry,root) if isinstance(entry,dict) else None) for entry in entries]
+    present=[(entry,data) for entry,data in loaded if data]
+    content,notes,paths=[],[],[]
+    share=total//max(1,len(present))
+    for entry,data in present:
+        mime=entry.get('mime_type','image/jpeg')
+        path=entry.get('path') or entry.get('image_path')
+        limit=min(share,(MAX_INLINE_IMAGE_BYTES*4)//3)
+        if len(data)<=limit:
+            content.append({'type':'image','data':data,'mimeType':mime});paths.append(path);continue
+        shrunk=shrink_image(base64.b64decode(data),(limit*3)//4)
+        if shrunk:
+            preview,(w,h),(pw,ph)=shrunk
+            content.append({'type':'image','data':base64.b64encode(preview).decode(),'mimeType':'image/jpeg'})
+            paths.append(path)
+            notes.append({'path':path,'returned':f'{pw}x{ph} JPEG preview of {w}x{h}'})
+        else:
+            notes.append({'path':path,'returned':'file reference only (too large for this response)'})
+    return content,notes,paths
+
+def response_size(content,structured):
+    """Bytes of the result as sent: the content list and structuredContent, serialized as write() does."""
+    return len(json.dumps({'content':content,'structuredContent':structured},ensure_ascii=True))
+
+# A result whose text alone does not fit is written to this folder of the runtime data
+# directory (one JSON file each, newest KEEP_RESULTS kept) and replaced by a short summary
+# naming the file; blendrelay_read_artifact reads it back in pages of at most TEXT_PAGE_BYTES.
+RESULTS_DIR='results';KEEP_RESULTS=50;TEXT_PAGE_BYTES=300_000;PREVIEW_CHARS=2000
+
+def _prune_results(folder):
+    files=sorted(folder.glob('*.json'),key=lambda f:f.stat().st_mtime,reverse=True)
+    for old in files[KEEP_RESULTS:]:
+        try:old.unlink()
+        except OSError:pass
+
+def spill_result(raw,result,root):
+    """`raw` with `result` replaced by a short summary; the full result goes to a file when `root` is known."""
+    text=json.dumps(result,ensure_ascii=False)
+    summary={'oversized':True,'bytes':len(text.encode('utf-8')),'preview':text[:PREVIEW_CHARS]}
+    if isinstance(result,dict):summary['keys']=[str(k)[:100] for k in list(result)[:50]]
+    path=None
+    if root is not None:
+        try:
+            folder=Path(root)/RESULTS_DIR;folder.mkdir(parents=True,exist_ok=True)
+            name=''.join(c if c.isalnum() or c in '-_' else '_' for c in str(raw.get('operation_id') or 'result'))[:80]
+            path=folder/f'{name}-{uuid.uuid4().hex[:8]}.json'
+            temporary=path.with_suffix('.tmp');temporary.write_text(text,encoding='utf-8');temporary.replace(path)
+            _prune_results(folder)
+        except OSError:path=None
+    if path:
+        summary.update(path=str(path),next_step='Too large to return here. Read the full result with blendrelay_read_artifact '
+                       '(path, then offset=next_offset for each further page), or return a smaller result next time.')
+    else:
+        summary['next_step']='Too large to return. Return a smaller result (summarise or page the data).'
+    return dict(raw,result=summary)
+
+def _utf8_cut(data,size):
+    """The largest cut at or below `size` that does not split a UTF-8 character."""
+    if size>=len(data):return len(data)
+    while size>0 and (data[size]&0xC0)==0x80:size-=1
+    return size
+
+def _whole_characters(data):
+    """`data` without a trailing incomplete UTF-8 character."""
+    for back in range(1,min(4,len(data))+1):
+        byte=data[-back]
+        if byte&0xC0!=0x80:
+            need=1 if byte<0x80 else 2 if byte>>5==6 else 3 if byte>>4==14 else 4
+            return data if need<=back else data[:-back]
+    return data
+
+def text_page(data,structured,limit=MAX_RESPONSE_BYTES):
+    """Text content for bytes read from `structured['offset']`, cut so the whole response fits `limit`."""
+    if not structured.get('eof'):data=_whole_characters(data)
+    start=structured.get('offset',0);size=len(data)
+    while True:
+        cut=_utf8_cut(data,size)
+        out=dict(structured,offset=start,eof=bool(structured.get('eof')) and cut==len(data))
+        if not out['eof']:
+            out['next_offset']=start+cut
+            out['note']=f'Bytes {start:,} to {start+cut:,} of {structured.get("total_bytes",0):,}. Read on with offset={start+cut}.'
+        content=[{'type':'text','text':data[:cut].decode('utf-8',errors='replace')}]
+        if response_size(content,out)<=limit or cut<=1:return content,out
+        size=cut//2
+
+def _fit_response(images,paths,notes,raw,result,limit):
+    images,paths,notes=list(images),list(paths),list(notes)
+    while True:
+        final=dict(raw,result=dict(result,image_budget=notes) if notes else dict(result))
+        content=images+[{'type':'text','text':json.dumps(final,ensure_ascii=False)}]
+        size=response_size(content,final)
+        if not images or size<=limit:return content,final,size
+        largest=max(range(len(images)),key=lambda i:len(images[i]['data']))
+        images.pop(largest);path=paths.pop(largest)
+        notes=[note for note in notes if note.get('path')!=path or path is None]
+        notes.append({'path':path,'returned':'file reference only (response size limit)'})
+
+def fit_response(images,paths,notes,raw,result,limit=MAX_RESPONSE_BYTES):
+    """(content, structured) under `limit` bytes: the largest image is dropped (its file stays on disk
+    and is named in result.image_budget) until the whole serialized result fits. Text that alone is
+    over `limit` is left to bound_result."""
+    return _fit_response(images,paths,notes,raw,result,limit)[:2]
+
+# Last resort when a result is still over the limit after images are dropped and its result is set
+# aside (e.g. a huge error or next_step around it): a compact, schema-valid stand-in that keeps the
+# job's id and status and names files that already exist. Nothing is written for it.
+MAX_FILE_REFS=20;MAX_KEPT_TEXT=200;MAX_ERROR_TEXT=500
+# Fields kept when the tool's schema is unknown (write()): those of job results.
+JOB_FIELDS=('operation_id','job_id','instance_id','action','status','error','result','next_step','created_at','unchanged')
+
+def _file_refs(result):
+    """Paths of files the (possibly already compacted) result names, at most MAX_FILE_REFS."""
+    refs=[]
+    if not isinstance(result,dict):return refs
+    items=[result]+[item for key in ('image_budget','images','files') if isinstance(result.get(key),list)
+                    for item in result[key][:200]]
+    for item in items:
+        values=[item] if isinstance(item,str) else [item.get(k) for k in ('path','image_path')] if isinstance(item,dict) else []
+        for value in values:
+            if isinstance(value,str) and 0<len(value)<=1000 and value not in refs:
+                refs.append(value)
+                if len(refs)>=MAX_FILE_REFS:return refs
+    return refs
+
+def compact_structured(structured,size,schema=None):
+    """A small stand-in for `structured` (a result of `size` bytes), valid for `schema`, or None
+    when a required field cannot be kept."""
+    properties=(schema or {}).get('properties')
+    allowed=set(properties) if properties is not None else set(JOB_FIELDS)
+    out={}
+    for key,value in structured.items():
+        if key not in allowed or key=='result':continue
+        if key=='error' and isinstance(value,dict):
+            out[key]={k:str(value[k])[:MAX_ERROR_TEXT] for k in ('code','message') if k in value}
+        elif key=='error' and isinstance(value,str):out[key]=value[:MAX_ERROR_TEXT]
+        elif value is None or isinstance(value,(bool,int,float)) or (isinstance(value,str) and len(value)<=MAX_KEPT_TEXT):
+            out[key]=value
+    if 'result' in allowed and (properties is not None or 'result' in structured):
+        original=structured.get('result')
+        result={'truncated':True,'bytes':size}
+        spilled=isinstance(original,dict) and original.get('oversized') and isinstance(original.get('path'),str)
+        if spilled:result['path']=original['path']
+        refs=[ref for ref in _file_refs(original) if ref!=result.get('path')]
+        if refs:result['files']=refs
+        result['next_step']=('The result was too large to return and was left out. '
+                             +('Read the full result with blendrelay_read_artifact (path, then offset=next_offset '
+                               'for each further page). ' if spilled else '')
+                             +('Files listed in files stay on disk. ' if refs else '')
+                             +'Return a smaller result next time.')
+        out['result']=result
+    if any(key in structured and key not in out for key in (schema or {}).get('required',())):return None
+    return out
+
+def bound_result(content,structured,size,schema,limit=None):
+    """(content, structured) unchanged when `size` fits `limit`; otherwise the compact stand-in."""
+    limit=MAX_RESPONSE_BYTES if limit is None else limit
+    if size<=limit or not isinstance(structured,dict):return content,structured
+    compact=compact_structured(structured,size,schema)
+    if compact is None:raise DomainError('RESULT_TOO_LARGE',f'The result ({size:,} bytes) is too large to return')
+    return [{'type':'text','text':json.dumps(compact,ensure_ascii=False)}],compact
+
 def tool_result(name,raw,root=None):
     if name=='blendrelay_blender_sessions' and isinstance(raw,list):raw={'sessions':raw}
     structured=raw
@@ -304,16 +480,31 @@ def tool_result(name,raw,root=None):
     if isinstance(result,dict) and (result.get('images') or result.get('image') or result.get('image_path')):
         entries=(result['images'] if isinstance(result.get('images'),list) else
                  [{'data':result.get('image'),'path':result.get('image_path'),'mime_type':result.get('mime_type','image/png')}])
-        content=[]
-        for entry in entries:
-            data=image_data(entry,root) if isinstance(entry,dict) else None
-            if data:content.append({'type':'image','data':data,'mimeType':entry.get('mime_type','image/jpeg')})
-        structured=dict(raw);structured['result']={k:v for k,v in result.items() if k not in ('images','image')}
-        content.append({'type':'text','text':json.dumps(structured,ensure_ascii=False)})
+        structured=dict(raw);plain={k:v for k,v in result.items() if k not in ('images','image')}
+        # Room for images: what the response limit leaves after the text, which is sent twice
+        # (as text content and as structuredContent), with some room for budget notes.
+        text_bytes=response_size([{'type':'text','text':json.dumps(dict(raw,result=plain),ensure_ascii=False)}],
+                                 dict(raw,result=plain))
+        if text_bytes>MAX_RESPONSE_BYTES-1024:  # The text alone does not fit: set it aside, keep the images.
+            raw=spill_result(raw,plain,root);plain=raw['result']
+            text_bytes=response_size([{'type':'text','text':json.dumps(raw,ensure_ascii=False)}],raw)
+        room=MAX_RESPONSE_BYTES-text_bytes-300*len(entries)-1024
+        images,budgeted,paths=bounded_images(entries,root,max(0,min(MAX_RESULT_IMAGE_CHARS,room)))
+        content,structured,size=_fit_response(images,paths,budgeted,raw,plain,MAX_RESPONSE_BYTES)
+        content,structured=bound_result(content,structured,size,TOOLS[name]['outputSchema'])
     elif name == 'blendrelay_read_artifact':
         data=base64.b64decode(raw['data']);mime=raw['mime_type'];structured={k:v for k,v in raw.items() if k!='data'}
-        content=inline_artifact_image(data,mime,structured) if mime.startswith('image/') else [{'type':'text','text':data.decode('utf-8')}]
-    else:content=[{'type':'text','text':json.dumps(raw,ensure_ascii=False)}]
+        if mime.startswith('image/'):content=inline_artifact_image(data,mime,structured)
+        else:content,structured=text_page(data,structured)
+    else:
+        content=[{'type':'text','text':json.dumps(raw,ensure_ascii=False)}]
+        # Results are bounded where they are made (Blender caps each at ~900 KB), but the text is
+        # sent twice (content and structuredContent); one that does not fit is set aside whole.
+        if isinstance(raw,dict) and 'result' in raw and response_size(content,raw)>MAX_RESPONSE_BYTES:
+            raw=structured=spill_result(raw,raw['result'],root)
+            content=[{'type':'text','text':json.dumps(raw,ensure_ascii=False)}]
+            # The fields around the result (a huge error, say) can still be over the limit.
+            content,structured=bound_result(content,structured,response_size(content,structured),TOOLS[name]['outputSchema'])
     failed=isinstance(raw,dict) and raw.get('status') in ('failed','interrupted','cancelled')
     validate(structured,TOOLS[name]['outputSchema'],path='structuredContent')
     return {'resultType':'complete','content':content,'structuredContent':structured,'isError':failed}
@@ -335,11 +526,16 @@ def call_tool(name,args,client,task_mode=False,cancel=None,deadline=None):
         if accepted:
             client.call('budget.commit',{'kind':kind,'instance_id':args.get('instance_id') or raw.get('instance_id')})
     if name == 'blendrelay_read_artifact' and isinstance(raw,dict):
+        start=args.get('offset',0);image=raw['mime_type'].startswith('image/')
+        if image and start:raise DomainError('INVALID_RANGE','offset is for text results; images are read whole')
         chunks=[base64.b64decode(raw['data'])]
-        while not raw.get('eof'):
-            raw=client.call('artifact.read',{'path':args['path'],'offset':sum(len(c) for c in chunks)})
+        # Images are read whole (a preview is made if needed); text one page at a time.
+        while not raw.get('eof') and (image or sum(len(c) for c in chunks)<TEXT_PAGE_BYTES):
+            raw=client.call('artifact.read',{'path':args['path'],'offset':start+sum(len(c) for c in chunks)})
             chunks.append(base64.b64decode(raw['data']))
-        raw=dict(raw,data=base64.b64encode(b''.join(chunks)).decode())
+        data=b''.join(chunks)
+        if not image:data=data[:_utf8_cut(data,TEXT_PAGE_BYTES)]
+        raw=dict(raw,data=base64.b64encode(data).decode(),offset=start,eof=start+len(data)>=raw.get('total_bytes',0))
     if task_mode:raw=wait_async(name,raw,client,cancel,deadline)
     return tool_result(name,raw,getattr(client,'root',None))
 
@@ -463,8 +659,31 @@ def respond(message,client):
     except Exception as error:
         return {'jsonrpc':'2.0','id':message.get('id'),'error':{'code':error_code(error),'message':str(error)}}
 
+# One JSON-RPC line, envelope and newline included, stays within 1 MiB. tool_result already keeps
+# content and structuredContent under MAX_RESPONSE_BYTES; this catches the rest (a huge id or _meta).
+MAX_MESSAGE_BYTES=1024*1024-2  # Reserve CRLF on Windows.
+
+def bounded_message(response,size):
+    """A replacement for a `response` whose line is `size` bytes, over MAX_MESSAGE_BYTES."""
+    def fits(message):return len(json.dumps(message,ensure_ascii=True))<=MAX_MESSAGE_BYTES
+    result=response.get('result')
+    structured=result.get('structuredContent') if isinstance(result,dict) else None
+    if (isinstance(structured,dict) and 'status' in structured
+            and ('operation_id' in structured or 'job_id' in structured)):
+        compact=compact_structured(structured,size)
+        out={'resultType':'complete','content':[{'type':'text','text':json.dumps(compact,ensure_ascii=False)}],
+             'structuredContent':compact,'isError':bool(result.get('isError'))}
+        meta=result.get('_meta')
+        if isinstance(meta,dict) and len(json.dumps(meta,ensure_ascii=True))<=4096:out['_meta']=meta
+        message={'jsonrpc':'2.0','id':response.get('id'),'result':out}
+        if fits(message):return message
+    message={'jsonrpc':'2.0','id':response.get('id'),'error':{'code':-32603,'message':f'Response too large ({size:,} bytes)'}}
+    return message if fits(message) else dict(message,id=None)
+
 def write(response):
-    with OUTPUT_LOCK:print(json.dumps(response,ensure_ascii=True),flush=True)
+    line=json.dumps(response,ensure_ascii=True)
+    if len(line)>MAX_MESSAGE_BYTES:line=json.dumps(bounded_message(response,len(line)),ensure_ascii=True)
+    with OUTPUT_LOCK:print(line,flush=True)
 
 class RuntimeStarter:
     """Start the runtime in the background so initialize and tools/list answer at once.

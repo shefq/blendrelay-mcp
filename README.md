@@ -190,7 +190,7 @@ BlendRelay can capture focused views of the selection so the agent receives both
 
 - Add multiple images from **Reference Images**, or drag images onto the 3D Viewport.
 - In **Sketch & Region**, draw strokes over the viewport to communicate paths, silhouettes, placement, or corrections.
-- Use an adjustable target box when the requested creation or change belongs in a specific volume.
+- Use an adjustable target box when the requested creation or change belongs in a specific volume. **Apply to Region** sends the box with its rotation, corners and the scene’s unit scale; a box left visible otherwise is marked as a guide the agent must not change.
 - State how each reference should be used. For example: “use image 1 for shape and image 2 only for materials.”
 
 Reference images guide the agent; they are not automatically converted into exact production geometry. Include known dimensions whenever accuracy matters.
@@ -205,6 +205,8 @@ Reference images guide the agent; they are not automatically converted into exac
 | Complex Production | Large scenes, multi-stage builds, animation, or detailed verification |
 
 Start with **High** quality for normal work. Use **Maximum** when visual finish matters more than generation time and token usage.
+
+On **Auto**, BlendRelay reads what the request asks for before what it is about: “Create a desk lamp with soft lighting” is a creation, “Make the selected chair 15% taller” an edit of the chair, and “Inspect the scene” a read-only request. A workflow you choose yourself always wins. The agent gets only the guidance that fits the task, and checks its own result in the same run; an explicit **Full Creation** keeps its extra visual check after the build. If a run finishes without a change BlendRelay can confirm, the chat says so instead of reporting success.
 
 ## Chat history and Undo
 

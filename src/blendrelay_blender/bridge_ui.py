@@ -25,7 +25,7 @@ from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
 STATE=dict(connection=None,online=False,instance=uuid.uuid4().hex,status='Disconnected',last_poll=0,versions=[],ack=None,root=None,
            codex_process=None,codex_output=None,codex_log=None,codex_started=0,
            agent_process=None,agent_output=None,agent_log=None,agent_backend='CODEX',agent_model='',agent_started=0,
-           active_agent_run_id=None,agent_job_errors=[],agent_recovered_errors=0,agent_expected_edit=False,agent_successful_edits=0,workspace_id=None,stopped_runs=set(),agent_workspace_id=None,agent_file=None,in_job=False,reopened_run=None,reopened_runs=set(),
+           active_agent_run_id=None,agent_job_errors=[],agent_recovered_errors=0,agent_expected_edit=False,agent_successful_edits=0,agent_unverified_edits=0,agent_edit_jobs=0,agent_fresh_look=None,agent_task=None,workspace_id=None,stopped_runs=set(),agent_workspace_id=None,agent_file=None,in_job=False,reopened_run=None,reopened_runs=set(),
            agent_verify_after=False,agent_is_verification=False,agent_original_request='')
 
 
@@ -484,6 +484,59 @@ def codex_paths(root, run_id):
     return agent_paths(root, run_id)
 
 
+def default_cube_only(context):
+    """True when the only selected object is Blender's untouched startup cube.
+
+    Selecting it says nothing about the request: "make a stool" with it selected is still a creation.
+    """
+    selected = list(context.selected_objects)
+    return len(selected) == 1 and untouched_startup_cube(selected[0])
+
+
+STARTUP_CUBE_NOTE = ('Blender\'s untouched startup Cube ("{name}", 2 m at the origin) is in the scene and is not '
+                     'part of the request. Keep the new work clear of it: hide it (hide_viewport and hide_render) '
+                     'or build beside it, never inside it.')
+
+
+def startup_cube(context):
+    """The visible untouched startup cube of the scene, if any (a creation would otherwise land inside it)."""
+    for obj in context.scene.objects:
+        if obj.name.split('.')[0] == 'Cube' and untouched_startup_cube(obj):
+            try:
+                if obj.visible_get():
+                    return obj
+            except (RuntimeError, ReferenceError):
+                pass
+    return None
+
+
+def untouched_startup_cube(obj):
+    try:
+        return (obj.type == 'MESH' and obj.name.split('.')[0] == 'Cube' and len(obj.data.vertices) == 8
+                and len(obj.data.polygons) == 6 and not obj.modifiers and obj.parent is None
+                and all(abs(v) < 1e-6 for v in obj.location) and all(abs(v) < 1e-6 for v in obj.rotation_euler)
+                and all(abs(v - 1) < 1e-6 for v in obj.scale) and all(abs(v - 2) < 1e-6 for v in obj.dimensions))
+    except (AttributeError, ReferenceError):
+        return False
+
+
+def vision_copy(source, scene_root, max_side=1920, quality=85):
+    """A JPEG of a reference image for vision, or the image itself when it needs no conversion.
+
+    Re-encoding goes through general._shrink_to_jpeg: the scene's render output settings are
+    never touched, and the temporary image datablock is always removed.
+    """
+    source = Path(source)
+    try:
+        if source.suffix.lower() in ('.jpg', '.jpeg') and source.stat().st_size <= 1500000:
+            return source
+        target = Path(scene_root) / 'reference_vision.jpg'
+        general._shrink_to_jpeg(source, target, max_side, quality)
+        return target if target.is_file() else source
+    except Exception:
+        return source
+
+
 def selection_context(context):
     selected=[]
     for obj in context.selected_objects[:50]:
@@ -854,7 +907,9 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
                 pass
 
 
-def start_agent(context, prompt_override=None, use_region=False, verification_pass=False):
+def start_agent(context, prompt_override=None, use_region=False, verification_pass=False, checking=False):
+    """Start the configured agent on the prompt. `checking` is a check the user asked for
+    (Verify & Fix): finding nothing to fix is then a complete answer, not a missing edit."""
     disable_windows_quickedit()
     active_proc = STATE.get('agent_process') or STATE.get('codex_process')
     if active_proc and active_proc.poll() is None:
@@ -998,11 +1053,15 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     if only_selected and not context.selected_objects:
         raise RuntimeError('No objects selected. Select at least one object in the 3D Viewport or disable "Only selected objects".')
 
+    # One description of this turn decides routing, guidance, captures, the expected edit and checks.
+    description = workflow.task(prompt, context.scene.blendrelay_task_mode, bool(context.selected_objects),
+                                context.mode, default_cube_only(context), region=bool(region_data and use_region))
+    task_mode = description['category']
     selected_objs = selection_context(context) if (edit_state or only_selected) else []
     selection_view_paths = []
     if context.selected_objects and not mesh_edit and only_selected:
         try:
-            selection_view_paths = capture_selection_views(root, run_id, context.selected_objects, angles=(35.0,) if not workflow.is_creation(workflow.choose(context.scene.blendrelay_task_mode, prompt, True, context.mode)) else (35.0,155.0,275.0))
+            selection_view_paths = capture_selection_views(root, run_id, context.selected_objects, angles=(35.0,) if not workflow.is_creation(task_mode) else (35.0,155.0,275.0))
         except Exception as error:
             STATE['status'] = f'Selected-object image capture unavailable: {error}'
     if edit_state:
@@ -1047,7 +1106,6 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     }
     workdir = Path(bpy.data.filepath).parent if bpy.data.filepath else Path(root)
 
-    task_mode = workflow.choose(context.scene.blendrelay_task_mode, prompt, bool(context.selected_objects), context.mode)
     verification = context.scene.blendrelay_verification
     visual = verification == 'VISUAL' or (verification == 'AUTO' and auto_verify)
     system_instructions = workflow.instructions(
@@ -1055,7 +1113,10 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         max_mcp_calls, max_edit_attempts, max_job_polls, resource_mode, output_quality,
         resource_profile['verification_passes'], autonomous,
     )
-    system_instructions += workflow.organic_rules(prompt)
+    system_instructions += workflow.guidance(description, prompt, visual=visual)
+    cube = startup_cube(context) if workflow.is_creation(task_mode) else None
+    if cube is not None:  # A creation built at the origin of a startup scene lands inside this cube.
+        system_instructions += '\n' + STARTUP_CUBE_NOTE.format(name=cube.name) + '\n'
     system_instructions += workflow.rough_first_rule(task_mode, getattr(context.scene, 'blendrelay_rough_first', True))
     if edit_state:
         system_instructions += '\n' + edit_context.RULES
@@ -1072,19 +1133,15 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         'agent': context_text['agent'],
         'only_selected': only_selected,
         'selected_objects': context_text['selected_objects'][:20],
+        'selected_object_count': len(context.selected_objects),
+        # Cut only when the list is given and longer than 20; outside the scope no names are listed.
+        'selected_objects_truncated': len(context_text['selected_objects']) > 20,
         'selected_object_view_images': context_text['selected_object_view_images'],
         'sketch_stroke_count': context_text['viewport_sketch'].get('stroke_count', 0),
         'sketch_hit_objects': context_text['viewport_sketch'].get('hit_objects', [])[:10],
         'sketch_viewport_image': context_text['sketch_viewport_image'],
-        'target_region': ({
-            'guide_object': region_data.get('guide_object'),
-            'center': [round(v, 3) for v in region_data.get('center', [])],
-            'dimensions': [round(v, 3) for v in region_data.get('dimensions', [])],
-            'overlapping_bounds': [
-                {'name': item.get('name'), 'type': item.get('type')}
-                for item in region_data.get('overlapping_bounds', [])[:10]
-            ],
-        } if region_data else None),
+        # Orientation, corners and units survive: two boxes with one center and size can face different ways.
+        'target_region': workflow.compact_region(region_data, applied=use_region),
         'reference_images': context_text['reference_images'],
         'mcp_call_budget': max_mcp_calls,
         'max_edit_attempts': max_edit_attempts,
@@ -1097,26 +1154,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     compact_ctx = workflow.compact(compact_ctx)
     context_snippet = json.dumps(compact_ctx, ensure_ascii=False, separators=(',', ':'))
 
-    vision_image_path = ref_image_path
-    if has_ref_image:
-        try:
-            need_opt = (ref_image_path.suffix.lower() not in ('.jpg', '.jpeg')) or (ref_image_path.stat().st_size > 1500000)
-            if need_opt:
-                out_jpg = scene_root / 'reference_vision.jpg'
-                b_img = bpy.data.images.load(str(ref_image_path), check_existing=False)
-                w, h = b_img.size
-                if max(w, h) > 1920:
-                    scale_factor = 1920.0 / max(w, h)
-                    b_img.scale(max(1, round(w * scale_factor)), max(1, round(h * scale_factor)))
-                b_img.file_format = 'JPEG'
-                b_img.filepath_raw = str(out_jpg)
-                context.scene.render.image_settings.quality = 85
-                b_img.save()
-                bpy.data.images.remove(b_img)
-                if out_jpg.is_file():
-                    vision_image_path = out_jpg
-        except Exception:
-            vision_image_path = ref_image_path
+    vision_image_path = vision_copy(ref_image_path, scene_root) if has_ref_image else ref_image_path
 
     ref_hint = ''
     if has_ref_image:
@@ -1248,9 +1286,17 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     STATE['agent_file']=bpy.data.filepath  # Save As keeps the scene's ID: the file tells versions apart.
     STATE['agent_job_errors']=[]
     STATE['agent_recovered_errors']=0
-    STATE['agent_expected_edit']=task_mode in ('BUILD','EDIT') and not verification_pass
+    # Any request that asks for a change expects an edit (an Auto creation too); a read-only one never does.
+    STATE['agent_expected_edit']=bool(description['expects_change']) and not verification_pass and not checking
+    STATE['agent_task']=description
     STATE['agent_successful_edits']=0
-    STATE['agent_verify_after']=bool(auto_verify and visual and task_mode=='BUILD' and not verification_pass)
+    STATE['agent_unverified_edits']=0
+    STATE['agent_edit_jobs']=0
+    STATE['agent_fresh_look']=None
+    # A second, visual repair run only for an explicit Full Creation: an Auto creation checks
+    # itself in its own turn (see workflow.CHECK_RULES) without another agent or renders.
+    STATE['agent_verify_after']=bool(auto_verify and visual and workflow.is_creation(task_mode) and description['explicit']
+                                     and not verification_pass)
     STATE['agent_is_verification']=bool(verification_pass)
     if not verification_pass:STATE['agent_original_request']=prompt
     try:
@@ -1335,12 +1381,16 @@ def check_agent():
     agent_name = agent_display_name(STATE.get('agent_backend', 'CODEX'))
     log_path = STATE.get('agent_log') or STATE.get('codex_log')
     log_text = Path(log_path).read_text(encoding='utf-8', errors='replace') if log_path and Path(log_path).exists() else ''
+    successful_edits = STATE.get('agent_successful_edits', 0)
+    unverified_edits = STATE.get('agent_unverified_edits', 0)
     failure = agent_permissions.agent_failure(
         code, message, log_text, STATE.get('agent_job_errors', ()),
-        STATE.get('agent_expected_edit', False), STATE.get('agent_successful_edits', 0),
-        agent=agent_name,
+        STATE.get('agent_expected_edit', False), successful_edits,
+        agent=agent_name, unverified_edits=unverified_edits,
     )
-    verify_after=bool(failure is None and STATE.get('agent_verify_after') and STATE.get('agent_successful_edits',0))
+    note = agent_permissions.outcome_note(STATE.get('agent_expected_edit', False), successful_edits, unverified_edits)
+    verify_after=bool(failure is None and STATE.get('agent_verify_after') and successful_edits)
+    reusable = fresh_look(edit_count(), STATE.get('agent_workspace_id')) if verify_after else None
     # The run may end just as the user opens another scene: what follows a run (a repair pass,
     # a checkpoint, its answer in the chat) belongs to its own scene, never to the one open now.
     run_scene=STATE.get('agent_workspace_id')
@@ -1372,6 +1422,9 @@ def check_agent():
     STATE['agent_recovered_errors'] = 0
     STATE['agent_expected_edit'] = False
     STATE['agent_successful_edits'] = 0
+    STATE['agent_unverified_edits'] = 0
+    STATE['agent_edit_jobs'] = 0
+    STATE['agent_fresh_look'] = None
     STATE['agent_verify_after'] = False
     STATE['agent_is_verification'] = False
     if verify_after:
@@ -1380,7 +1433,8 @@ def check_agent():
             quality=getattr(bpy.context.scene,'blendrelay_output_quality','HIGH')
             angles=(35.0,125.0,215.0,305.0) if quality=='MAXIMUM' else (35.0,155.0,275.0)
             geometry=[obj for obj in bpy.context.scene.objects if obj.type in {'MESH','CURVE','SURFACE','META','FONT','VOLUME','POINTCLOUD','GREASEPENCIL'}]
-            views=capture_selection_views(root,'verify-'+uuid.uuid4().hex[:12],geometry,
+            # A whole-scene picture the run took after its last edit already shows the result.
+            views=reusable or capture_selection_views(root,'verify-'+uuid.uuid4().hex[:12],geometry,
                                           angles=angles,max_dimension=1024 if quality=='MAXIMUM' else 768)
             if not views:
                 shot=general.screenshot(root,max_dimension=1024 if quality=='MAXIMUM' else 768)
@@ -1412,11 +1466,15 @@ def check_agent():
             ]
             message = clean_lines[-1] if clean_lines else 'Completed'
         STATE['status'] = f'{agent_name} finished' + (f': {message[:200]}' if message else '')
+        if note:
+            STATE['status'] = f'{agent_name} finished; no scene change detected'
         if reopened and here:
             STATE['status'] = f'{agent_name} finished, but the file was opened again; no check or checkpoint was made'
         elif not own_scene:
             STATE['status'] = f'{agent_name} finished in another scene; no check or checkpoint was made here'
         tell(message, 'final')
+        if note:
+            tell(note, 'status')
         if reopened:
             tell('The file was opened again as this task finished, so the changes it made since the file '
                  'was last saved are gone. No check or checkpoint was made.', 'status')
@@ -1493,6 +1551,44 @@ def job_of_this_run(job):
     return bool(active) and job.get('agent_run_id') in (None, '', active)
 
 
+def remember_fresh_look(job, result, error):
+    """Keep the run's latest whole-scene picture (look="around"/"camera") with the edit count it shows.
+
+    The check after an explicit Full Creation reuses it instead of rendering again, as long as
+    no edit came after it, the frame is the same and it shows the whole scene.
+    """
+    if error or not isinstance(result, dict) or result.get('view') not in ('around', 'camera'):
+        return
+    arguments = job.get('arguments') or {}
+    if arguments.get('look_only') or arguments.get('only'):
+        return  # Some objects alone: not a picture of the result.
+    paths = [path for path in result_image_paths(result) if path]
+    if paths:
+        STATE['agent_fresh_look'] = dict(paths=paths, edits=edit_count(),
+                                         frame=bpy.context.scene.frame_current, workspace=job.get('workspace_id'))
+
+
+def edit_count():
+    """Edit jobs of the run so far, whatever their outcome: a failed script or one whose change
+    BlendRelay could not detect may still have changed what a picture shows."""
+    return STATE.get('agent_edit_jobs', 0)
+
+
+def count_edit_job(action):
+    if action in agent_permissions.EDIT_ACTIONS:
+        STATE['agent_edit_jobs'] = STATE.get('agent_edit_jobs', 0) + 1
+
+
+def fresh_look(edits, workspace):
+    """Paths of a picture still showing the current result, or None (see remember_fresh_look)."""
+    look = STATE.get('agent_fresh_look')
+    if (not look or look['edits'] != edits or look['frame'] != bpy.context.scene.frame_current
+            or (look['workspace'] and workspace and look['workspace'] != workspace)):
+        return None
+    paths = [path for path in look['paths'] if Path(path).is_file()]
+    return paths if len(paths) == len(look['paths']) else None
+
+
 def received(response):
     if 'error' in response:
         print(f"[BlendRelay Bridge] ❌ Error from runtime: {response['error']['message']}", flush=True)
@@ -1521,7 +1617,9 @@ def received(response):
                               or (action == 'execute' and isinstance(result, dict) and result.get('image_path'))):
                 feed('', 'image', result_image_paths(result))  # What the agent just looked at.
             if job_of_this_run(job):
-                agent_permissions.record_job_outcome(STATE, action, op_id, error)
+                count_edit_job(action)
+                agent_permissions.record_job_outcome(STATE, action, op_id, error, result)
+                remember_fresh_look(job, result, error)
             if error:
                 print(f"[BlendRelay Bridge] ❌ Job '{action}' failed: {error}", flush=True)
             else:
@@ -1533,7 +1631,8 @@ def received(response):
             result = {'refused': True} if isinstance(e, Refused) else None
             error = str(e)
             if job_of_this_run(job):
-                agent_permissions.record_job_outcome(STATE, action, op_id, error)
+                count_edit_job(action)
+                agent_permissions.record_job_outcome(STATE, action, op_id, error, result)
             print(f"[BlendRelay Bridge] ❌ Exception in job '{action}': {e}", flush=True)
         if IMAGE_PATHS_FEATURE not in STATE.get('runtime_features', ()):
             result = inline_images(result)  # older runtime/gateway reads embedded images only
@@ -1653,7 +1752,7 @@ class BR_OT_VerifyAndFix(bpy.types.Operator):
                     "Write and execute targeted Python code to fix all issues and polish the scene. "
                     "Take a final screenshot to confirm the repair."
                 )
-            start_agent(context, prompt_override=verify_prompt)
+            start_agent(context, prompt_override=verify_prompt, checking=True)
             self.report({'INFO'}, 'AI Visual Verification & Repair task launched')
         except Exception as e:
             self.report({'ERROR'}, str(e))

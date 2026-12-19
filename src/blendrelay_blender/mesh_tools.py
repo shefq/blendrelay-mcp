@@ -1,5 +1,6 @@
 """Selected mesh operations with parameter checks and compact geometry verification."""
 import math
+import uuid
 import bpy
 import bmesh
 from mathutils import Vector
@@ -27,6 +28,55 @@ def validate(names=None):
     return dict(objects=reports, note='Local mesh checks only. Open boundaries can be intentional; these checks do not establish alignment, intersections, or visual quality.')
 
 
+def _extrude(bm, distance):
+    """Extrude the selected visible faces along the summed normals of each source vertex.
+
+    Every new vertex is moved by the normal of the exact vertex it was extruded from. A
+    temporary integer vertex layer, which extrusion copies onto the new vertices, carries
+    that identity; looking up the nearest original position instead (as before) could pick
+    the wrong one of two coincident vertices on surfaces facing apart, and cost O(n²).
+    """
+    name = '_blendrelay_extrude_' + uuid.uuid4().hex[:12]
+    while name in bm.verts.layers.int:
+        name = '_blendrelay_extrude_' + uuid.uuid4().hex[:12]
+    layer = bm.verts.layers.int.new(name)
+    try:
+        # Adding a layer reallocates element data: collect the selection after it.
+        faces = [f for f in bm.faces if f.select and not f.hide]
+        sums = {}
+        for face in faces:  # One linear pass: each selected face adds its normal to its corners once.
+            for vert in face.verts:
+                total = sums.get(vert)
+                if total is None:
+                    sums[vert] = face.normal.copy()
+                else:
+                    total += face.normal
+        normals = [None]
+        for vert, total in sums.items():
+            vert[layer] = len(normals)
+            normals.append(total.normalized())
+        result = bmesh.ops.extrude_face_region(bm, geom=faces)
+        new = [v for v in result['geom'] if isinstance(v, bmesh.types.BMVert)]
+        moves = []
+        for vert in new:
+            source = vert[layer]
+            if not 0 < source < len(normals):
+                raise RuntimeError('Extrusion lost the source of a new vertex; no vertex was moved. '
+                                   'Undo the extrusion (Ctrl+Z) and report this mesh.')
+            moves.append((vert, normals[source]))
+        for vert, normal in moves:
+            vert.co += normal * distance
+        for vert in bm.verts:
+            vert.select_set(False)
+        for vert in new:
+            vert.select_set(True)
+        bm.select_flush_mode()
+    finally:
+        own = bm.verts.layers.int.get(name)
+        if own is not None:
+            bm.verts.layers.int.remove(own)
+
+
 def edit(operation, distance=.02, segments=3, material=None):
     if bpy.context.mode != 'EDIT_MESH':
         raise ValueError('mesh_edit requires mesh Edit Mode')
@@ -51,8 +101,9 @@ def edit(operation, distance=.02, segments=3, material=None):
         chosen=edges if operation in {'bevel','bridge'} else verts if operation=='move_normal' else faces
         if not chosen: continue
         if operation=='bridge':
+            edge_set=set(edges)
             nodes={v for e in edges for v in e.verts}
-            if any(sum(e in edges for e in v.link_edges)!=2 for v in nodes):
+            if any(sum(e in edge_set for e in v.link_edges)!=2 for v in nodes):
                 raise ValueError('Bridge requires two selected closed edge loops in one mesh')
             components=[]
             remaining=set(nodes)
@@ -61,7 +112,7 @@ def edit(operation, distance=.02, segments=3, material=None):
                 while stack:
                     v=stack.pop()
                     for e in v.link_edges:
-                        if e not in edges: continue
+                        if e not in edge_set: continue
                         other=e.other_vert(v)
                         if other in remaining:
                             remaining.remove(other);group.add(other);stack.append(other)
@@ -77,15 +128,7 @@ def edit(operation, distance=.02, segments=3, material=None):
         if operation=='bevel':
             bmesh.ops.bevel(bm,geom=edges,offset=distance,segments=segments,affect='EDGES',clamp_overlap=True)
         elif operation=='extrude':
-            normals={v:sum((f.normal for f in v.link_faces if f in faces),Vector()).normalized() for f in faces for v in f.verts}
-            result=bmesh.ops.extrude_face_region(bm,geom=faces)
-            new=[v for v in result['geom'] if isinstance(v,bmesh.types.BMVert)]
-            for v in new:
-                nearest=min(normals,key=lambda old:(old.co-v.co).length_squared)
-                v.co += normals[nearest]*distance
-            for v in bm.verts: v.select_set(False)
-            for v in new: v.select_set(True)
-            bm.select_flush_mode()
+            _extrude(bm,distance)
         elif operation=='inset':
             bmesh.ops.inset_region(bm,faces=faces,thickness=distance,depth=0,use_even_offset=True)
         elif operation=='bridge':

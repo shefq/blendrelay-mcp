@@ -46,6 +46,105 @@ class ImageByPathTests(unittest.TestCase):
             self.assertEqual(out['content'][0], {'type': 'image', 'data': base64.b64encode(b'png').decode(), 'mimeType': 'image/png'})
 
 
+class ResultBoundTests(unittest.TestCase):
+    """The whole serialized result stays bounded even when text around the result is oversized."""
+
+    def size(self, out):
+        return server.response_size(out['content'], out['structuredContent'])
+
+    def test_capture_with_oversized_text_around_the_result_is_compacted(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for name in ('a', 'b'):
+                path = Path(root) / 'focused_views' / f'{name}.jpg'
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b'jpeg' * 100)
+                paths.append(str(path))
+            message = '✓é😀' * 200_000  # Escaped as \uXXXX (12 bytes for the emoji), sent twice.
+            raw = {'operation_id': 'cap-1', 'status': 'failed', 'error': {'code': 'X', 'message': message},
+                   'result': {'output': 'Vue — ✓', 'images': [{'path': p, 'mime_type': 'image/jpeg'} for p in paths]}}
+            out = server.tool_result('capture_focused_view', raw, root)
+            self.assertLessEqual(self.size(out), server.MAX_RESPONSE_BYTES)
+            self.assertLessEqual(len(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': out}, ensure_ascii=True)),
+                                 server.MAX_MESSAGE_BYTES)
+            structured = out['structuredContent']
+            self.assertEqual((structured['operation_id'], structured['status']), ('cap-1', 'failed'))
+            self.assertTrue(out['isError'])
+            self.assertEqual(structured['error'], {'code': 'X', 'message': message[:server.MAX_ERROR_TEXT]})
+            result = structured['result']
+            self.assertTrue(result['truncated'])
+            self.assertEqual(sorted(result['files']), sorted(paths))  # Existing files are still named.
+            # The result set aside before the fallback is kept and still readable in pages; nothing more is written.
+            spilled = list((Path(root) / server.RESULTS_DIR).glob('*.json'))
+            self.assertEqual([str(p) for p in spilled], [result['path']])
+            self.assertIn('blendrelay_read_artifact', result['next_step'])
+            self.assertEqual(json.loads(out['content'][0]['text']), structured)
+            self.assertEqual(len([c for c in out['content'] if c['type'] == 'image']), 0)
+
+    def test_oversized_text_without_images_or_data_folder(self):
+        raw = {'operation_id': 'big-3', 'status': 'complete', 'next_step': '"' * 600_000, 'result': {'text': 'x' * 10}}
+        out = server.tool_result('execute_blender_python', raw)
+        self.assertLessEqual(self.size(out), server.MAX_RESPONSE_BYTES)
+        structured = out['structuredContent']
+        self.assertEqual((structured['operation_id'], structured['status']), ('big-3', 'complete'))
+        self.assertNotIn('next_step', structured)
+        self.assertNotIn('path', structured['result'])
+        self.assertFalse(out['isError'])
+
+    def test_limit_boundary(self):
+        raw = {'operation_id': 'edge', 'status': 'complete', 'next_step': '✓' * 20_000, 'result': {'t': 'é' * 100}}
+        exact = self.size({'content': [{'type': 'text', 'text': json.dumps(raw, ensure_ascii=False)}], 'structuredContent': raw})
+        with mock.patch.object(server, 'MAX_RESPONSE_BYTES', exact):
+            out = server.tool_result('execute_blender_python', dict(raw))
+        self.assertEqual(out['structuredContent'], raw, 'a result exactly at the limit is unchanged')
+        self.assertEqual(self.size(out), exact)
+        with mock.patch.object(server, 'MAX_RESPONSE_BYTES', exact - 1):
+            out = server.tool_result('execute_blender_python', dict(raw))
+        self.assertLessEqual(self.size(out), exact - 1)
+        self.assertTrue(out['structuredContent']['result']['truncated'])
+        self.assertEqual(out['structuredContent']['operation_id'], 'edge')
+        # bound_result itself: identity at the limit, compact one byte below.
+        content = [{'type': 'text', 'text': json.dumps(raw, ensure_ascii=False)}]
+        same = server.bound_result(content, raw, exact, server.JOB_OUTPUT, limit=exact)
+        self.assertIs(same[0], content)
+        self.assertIs(same[1], raw)
+        smaller = server.bound_result(content, raw, exact, server.JOB_OUTPUT, limit=exact - 1)[1]
+        self.assertEqual(smaller['result']['bytes'], exact)
+
+    def test_normal_results_are_untouched(self):
+        raw = {'operation_id': 'n', 'status': 'complete', 'result': {'note': 'petit ✓'}}
+        out = server.tool_result('execute_blender_python', raw)
+        self.assertIs(out['structuredContent'], raw)
+        with mock.patch.object(server, 'compact_structured', side_effect=AssertionError('not called')):
+            server.tool_result('execute_blender_python', raw)
+
+    def write_line(self, response):
+        stdout = io.StringIO()
+        with mock.patch.object(sys, 'stdout', stdout):
+            server.write(response)
+        line = stdout.getvalue()
+        self.assertLessEqual(len(line.encode('utf-8')), 1024 * 1024)
+        return json.loads(line)
+
+    def test_written_line_including_envelope_stays_under_one_mib(self):
+        structured = {'operation_id': 't', 'status': 'complete', 'result': {'x': '😀' * 100_000}}
+        result = {'resultType': 'complete', 'content': [{'type': 'text', 'text': json.dumps(structured)}],
+                  'structuredContent': structured, 'isError': False,
+                  '_meta': {'io.modelcontextprotocol/related-task': {'taskId': 'k'}}}
+        message = self.write_line({'jsonrpc': '2.0', 'id': 7, 'result': result})
+        self.assertEqual(message['id'], 7)
+        self.assertEqual(message['result']['structuredContent']['status'], 'complete')
+        self.assertTrue(message['result']['structuredContent']['result']['truncated'])
+        self.assertEqual(message['result']['_meta'], result['_meta'])
+        # Small results pass through unchanged.
+        small = {'jsonrpc': '2.0', 'id': 8, 'result': {'resultType': 'complete', 'content': [], 'isError': False}}
+        self.assertEqual(self.write_line(small), small)
+        # An id that alone is too large: an error without it.
+        huge = self.write_line({'jsonrpc': '2.0', 'id': 'i' * (1024 * 1024), 'result': {}})
+        self.assertIsNone(huge['id'])
+        self.assertEqual(huge['error']['code'], -32603)
+
+
 class LongTaskTests(unittest.TestCase):
     def test_task_outlives_old_fixed_poll_count(self):
         class Client:

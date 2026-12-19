@@ -100,6 +100,7 @@ class Service(Bridge, AssetService):
         # CLI maintenance without a workspace ID clears every operational workspace.
         self.storage.clear()
         for path in self.bridge_dir.glob('*.json'): path.unlink(missing_ok=True)
+        self._index_reset()  # Every receipt is gone, and with it every queued or running job.
         for name in ('agent_runs', 'scene_versions', 'conversations', 'restored_scenes',
                      'focused_views', 'selection_views', 'sources', 'workspaces'):
             target = self.storage.root / name
@@ -131,8 +132,10 @@ class Service(Bridge, AssetService):
     # Generated previews live in the shared root (older releases) or in each scene
     # workspace; registered sources live only in the shared root. Agents also save
     # final renders inside the scene workspace, so images there are readable
-    # (rpc_artifact_read still accepts image types only).
-    SHARED_ARTIFACT_DIRS = ("sources", "focused_views", "selection_views")
+    # (rpc_artifact_read accepts image types only, and JSON in RESULTS_DIR: results the
+    # gateway set aside because they were too large to return).
+    SHARED_ARTIFACT_DIRS = ("sources", "focused_views", "selection_views", "results")
+    RESULTS_DIR = "results"
 
     def _readable_artifact(self, artifact):
         root = self.storage.root.resolve()
@@ -158,6 +161,8 @@ class Service(Bridge, AssetService):
         mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".webp": "image/webp", ".bmp": "image/bmp", ".tif": "image/tiff",
                 ".tiff": "image/tiff"}.get(artifact.suffix.lower())
+        if artifact.suffix.lower() == ".json" and artifact.is_relative_to(self.storage.root.resolve() / self.RESULTS_DIR):
+            mime = "application/json"
         if not mime:
             raise BlendRelayError("UNSUPPORTED_ARTIFACT", "Unsupported visual artifact")
         with artifact.open("rb") as stream:

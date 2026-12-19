@@ -569,28 +569,52 @@ def inspect_scene(offset=0, limit=20, object_name=None, names=None):
                 objects=[_object_summary(o) for o in filtered[offset:offset + limit]])
 
 
-def restore_viewport_state():
-    """Ensure viewport overlays and selection remain visible without changing editing mode."""
-    try:
-        # Ensure Viewport Overlays and Selection Highlighting are active across all 3D viewports
-        wm = getattr(bpy.context, 'window_manager', None)
-        if wm:
-            for win in wm.windows:
-                for area in win.screen.areas:
-                    if area.type == 'VIEW_3D':
-                        for space in area.spaces:
-                            if space.type == 'VIEW_3D':
-                                if not space.overlay.show_overlays:
-                                    space.overlay.show_overlays = True
-                                if not space.overlay.show_outline_selected:
-                                    space.overlay.show_outline_selected = True
-                        area.tag_redraw()
-    except Exception:
-        pass
+def _view_spaces():
+    wm = getattr(bpy.context, 'window_manager', None)
+    for win in (wm.windows if wm else ()):
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                for space in area.spaces:
+                    if space.type == 'VIEW_3D':
+                        yield area, space
 
+
+def viewport_state():
+    """The overlay switches of each open 3D view, kept for the length of one job.
+
+    A handful of values, not a scene snapshot; nothing is held past the job.
+    """
     try:
-        for obj in bpy.data.objects:
-            if getattr(obj, 'hide_select', False):obj.hide_select=False
+        return [(space, space.overlay.show_overlays, space.overlay.show_outline_selected)
+                for _area, space in _view_spaces()]
+    except Exception:
+        return []
+
+
+def restore_viewport_state(state=None):
+    """Put each 3D view's overlays and selected-object outline back after a job.
+
+    With a state from viewport_state() the user's own choices come back, including
+    overlays they had turned off; without one (older callers), both are switched on.
+    Objects' selection locks are never changed: a lock the user or a recipe set stays.
+    """
+    try:
+        if state is None:
+            for area, space in _view_spaces():
+                space.overlay.show_overlays = True
+                space.overlay.show_outline_selected = True
+                area.tag_redraw()
+            return
+        for space, overlays, outline in state:
+            try:
+                if space.overlay.show_overlays != overlays:
+                    space.overlay.show_overlays = overlays
+                if space.overlay.show_outline_selected != outline:
+                    space.overlay.show_outline_selected = outline
+            except (ReferenceError, AttributeError):
+                continue  # A view closed or a file loaded by the job.
+        for area, _space in _view_spaces():
+            area.tag_redraw()
     except Exception:
         pass
 
@@ -610,12 +634,18 @@ def _scene_progress(before):
         bounds=[round(max(p[i] for p in points)-min(p[i] for p in points),3) for i in range(3)]
     return {'created_objects':sorted(current['objects']-before['objects'])[:200],
             'created_object_count':len(current['objects']-before['objects']),
+            'removed_object_count':len(before['objects']-current['objects']),
             'created_materials':sorted(current['materials']-before['materials'])[:100],
             'created_collection_count':len(current['collections']-before['collections']),
             'scene_object_count':len(current['objects']),'scene_bounds':bounds}
 
 def _problems_after(progress):
-    """What a build left floating or too heavy, in plain sentences; quiet when the scene is large or fine."""
+    """What a build left floating or too heavy, in plain sentences; quiet when the scene is large or fine.
+
+    Only what this step created is reported (the scene's other objects are still the
+    neighbours it is measured against). Floating is found by sampling, so it is labelled
+    a candidate: a hanging lamp or a flying bird can be meant.
+    """
     try:
         from . import organic
         if not progress.get('created_object_count'):
@@ -623,9 +653,86 @@ def _problems_after(progress):
         meshes = [obj for obj in bpy.context.view_layer.objects if obj.type == 'MESH' and obj.visible_get()]
         if len(meshes) > 60 or sum(len(obj.data.polygons) for obj in meshes) > 1500000:
             return []
-        return organic.check(quick=True)['problems'][:6]
+        created = progress.get('created_objects')
+        problems = []
+        for line in organic.check(quick=True)['problems']:
+            if 'floats' in line:
+                if created is not None and not any(f"'{name}'" in line for name in created):
+                    continue  # Not this step's object.
+                line = f'Candidate (sampled, may be intended): {line}'
+            problems.append(line)
+        return problems[:6]
     except Exception:
         return []
+
+
+class _ChangeWatch:
+    """Which datablocks one job changed, from Blender's own update tracking.
+
+    Pending updates are flushed first, so the user's own earlier changes are not counted.
+    A depsgraph handler then listens for the whole job: a script, a helper or a save may
+    evaluate the depsgraph several times (view_layer.update(), ray casts), and each of those
+    evaluations reports what changed since the previous one. summary() flushes the rest and
+    detaches the handler; close() detaches it in any case. Arbitrary Python can change data
+    Blender does not re-evaluate (a custom property, mesh coordinates without mesh.update()),
+    so an empty list means "no change detected", not "nothing changed".
+    """
+    LIMIT = 200
+
+    def __init__(self):
+        self.changed = {}
+        self._handler = None
+        try:
+            bpy.context.evaluated_depsgraph_get()
+        except Exception:
+            pass
+
+        def collect(scene, depsgraph):
+            for update in depsgraph.updates:
+                if len(self.changed) >= self.LIMIT:
+                    return
+                try:
+                    self.changed[(type(update.id).__name__, update.id.name)] = True
+                except (ReferenceError, AttributeError):
+                    continue
+
+        try:
+            bpy.app.handlers.depsgraph_update_post.append(collect)
+            self._handler = collect
+        except Exception:
+            pass
+
+    def close(self):
+        handler, self._handler = self._handler, None
+        try:
+            handlers = bpy.app.handlers.depsgraph_update_post
+            if handler is not None and handler in handlers:
+                handlers.remove(handler)
+        except Exception:
+            pass
+
+    def summary(self, sample=8):
+        if self._handler is not None:
+            try:
+                bpy.context.evaluated_depsgraph_get()
+            except Exception:
+                pass
+            self.close()
+        names = [f'{kind}:{name}' for kind, name in self.changed]
+        return {'count': len(names), 'sample': names[:sample], 'truncated': len(names) > sample}
+
+
+def _after_job(before_state, watch):
+    """(progress, changed, checks) of a finished job, the change list taken first."""
+    changed = watch.summary()
+    return _scene_progress(before_state), changed, scene_helpers.end_checks()
+
+
+def _evidence(progress, changed, checks):
+    """Fill a job's progress with what changed and what was checked, in a few hundred bytes."""
+    progress['changed'] = changed
+    progress['checks'] = checks or {'status': 'unverified', 'scope': 'arbitrary Python'}
+    return progress
 
 
 def execute_code(code, label='Prompt edit'):
@@ -641,7 +748,10 @@ def execute_code(code, label='Prompt edit'):
         pass
     bpy_proxy, mathutils = _make_bpy_proxy()
     editing_state = edit_context.remember()
+    views = viewport_state()
     namespace = {'bpy': bpy_proxy, 'mathutils': mathutils, 'br': scene_helpers, '__name__': '__blendrelay__'}
+    watch = _ChangeWatch()
+    scene_helpers.begin_checks()
     try:
         compiled = compile(code, '<BlendRelay MCP>', 'exec')
         buf = io.StringIO()
@@ -652,16 +762,17 @@ def execute_code(code, label='Prompt edit'):
         if len(json.dumps(value)) > 100000:
             value = {'truncated': True, 'text': str(value)[:100000]}
         return {'executed': True, 'result': value, 'output': buf.getvalue()[-10000:],
-                'progress':_scene_progress(before_state)}
+                'progress':_evidence(*_after_job(before_state, watch))}
     except Exception:
         return {'executed': False, 'error': traceback.format_exc()[-8000:],
-                'progress':_scene_progress(before_state)}
+                'progress':_evidence(*_after_job(before_state, watch))}
     finally:
+        watch.close()
         try:
             edit_context.restore(editing_state)
         except Exception as error:
             print("BlendRelay could not restore editing mode:", error)
-        restore_viewport_state()
+        restore_viewport_state(views)
 
 
 def execute(root, code, label='Prompt edit', save_checkpoint=False, **kwargs):
@@ -678,21 +789,26 @@ def execute(root, code, label='Prompt edit', save_checkpoint=False, **kwargs):
         pass
     bpy_proxy, mathutils = _make_bpy_proxy()
     editing_state = edit_context.remember()
+    views = viewport_state()
     namespace = {'bpy': bpy_proxy, 'mathutils': mathutils, 'br': scene_helpers, '__name__': '__blendrelay__'}
     before_state=_scene_snapshot()
     should_checkpoint = bool(save_checkpoint or kwargs.get('checkpoint', False))
     before = checkpoint(root, 'Before: ' + label) if should_checkpoint else None
     output = io.StringIO()
+    watch = _ChangeWatch()
+    scene_helpers.begin_checks()
     try:
         compiled = compile(code, '<BlendRelay MCP>', 'exec')
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             exec(compiled, namespace, namespace)
+        changed = watch.summary()  # Before the checkpoint: saving is not the script's change.
         after = checkpoint(root, label) if should_checkpoint else None
         value = namespace.get('result')
         value = json.loads(json.dumps(value, default=str))
         if len(json.dumps(value)) > 100000:
             value = {'truncated': True, 'text': str(value)[:100000]}
-        res = dict(output=output.getvalue()[-100000:], result=value,progress=_scene_progress(before_state))
+        res = dict(output=output.getvalue()[-100000:], result=value,
+                   progress=_evidence(_scene_progress(before_state), changed, scene_helpers.end_checks()))
         if before:
             res['before'] = before
         if after:
@@ -713,21 +829,23 @@ def execute(root, code, label='Prompt edit', save_checkpoint=False, **kwargs):
     except Exception:
         res = dict(failed=True, error=traceback.format_exc()[-12000:],
                     output=output.getvalue()[-100000:],
-                    progress=_scene_progress(before_state),
+                    progress=_evidence(*_after_job(before_state, watch)),
                     recovery='Fix the error in your script and continue. Do NOT restore the scene unless specifically instructed by the user.')
         if before:
             res['before'] = before
         return res
     finally:
+        watch.close()
         try:
             edit_context.restore(editing_state)
         except Exception as error:
             print("BlendRelay could not restore editing mode:", error)
-        restore_viewport_state()
+        restore_viewport_state(views)
 
 
 def build_batch(operations, label='Scene batch'):
     if not isinstance(operations, list) or not operations: raise ValueError('operations must be a non-empty list')
+    views = viewport_state()
     created, materials = [], []
     for index, operation in enumerate(operations):
         if not isinstance(operation, dict): raise ValueError(f'operation {index} must be an object')
@@ -803,7 +921,7 @@ def build_batch(operations, label='Scene batch'):
             if 'rotation' in operation and kind not in {'transform'}: obj.rotation_euler = operation['rotation']
             if 'scale' in operation and kind not in {'transform'}: obj.scale = operation['scale']
         if hasattr(obj, 'name') and kind not in {'material','world','assign_material','transform','parent','modifier','keyframe'}: created.append(obj.name)
-    restore_viewport_state()
+    restore_viewport_state(views)
     return {'executed': True, 'label': label, 'operations': len(operations), 'created': created, 'materials': materials}
 
 
@@ -1147,6 +1265,7 @@ def _screenshot(root, context, max_dimension, view):
         area, window, region = _viewport_area(context)
     scene = bpy.context.scene
     r = scene.render
+    views = viewport_state()
     old = (r.filepath, r.resolution_x, r.resolution_y,
            r.resolution_percentage, r.image_settings.file_format)
     path = _capture_dir(root) / (uuid.uuid4().hex + '.png')
@@ -1207,7 +1326,7 @@ def _screenshot(root, context, max_dimension, view):
     finally:
         (r.filepath, r.resolution_x, r.resolution_y,
          r.resolution_percentage, r.image_settings.file_format) = old
-        restore_viewport_state()
+        restore_viewport_state(views)
 
 
 # ── Dispatcher ────────────────────────────────────────────────────────────────

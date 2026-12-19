@@ -201,20 +201,43 @@ def opencode_run_failed(log_text):
 
 
 EDIT_ACTIONS = frozenset({'execute', 'execute_code', 'build_batch', 'mesh_edit', 'restore', 'asset_import'})
+SCRIPT_ACTIONS = frozenset({'execute', 'execute_code'})
 
 
-def record_job_outcome(state, action, operation_id, error=None):
+def changed_scene(action, result):
+    """Whether a successful edit job shows that the scene changed.
+
+    Typed edits change what they name. A Python script shows it in its progress:
+    objects created or removed, or datablocks Blender re-evaluated. A result without
+    progress (an older add-on) counts as changed, as it always did.
+    """
+    if action not in SCRIPT_ACTIONS or not isinstance(result, dict) or not isinstance(result.get('progress'), dict):
+        return True
+    progress = result['progress']
+    changed = progress.get('changed')
+    if not isinstance(changed, dict):
+        return True
+    return bool(progress.get('created_object_count') or progress.get('removed_object_count')
+                or progress.get('created_materials') or changed.get('count'))
+
+
+def record_job_outcome(state, action, operation_id, error=None, result=None):
     """Track one Blender job of the running agent task in `state`.
 
-    A failed job stays in `agent_job_errors` until a later edit succeeds. An agent
-    that hits an error and then fixes it (for example a typo in its generated
-    Python) has recovered, so only errors after the last successful edit fail the
-    run; recovered errors are counted in `agent_recovered_errors`.
+    A failed job stays in `agent_job_errors` until a later edit succeeds and shows
+    that it changed the scene. An agent that hits an error and then fixes it (for
+    example a typo in its generated Python) has recovered, so only errors after the
+    last changing edit fail the run; recovered errors are counted in
+    `agent_recovered_errors`. A script that ran but showed no change (a read, or a
+    change Blender does not track) is counted in `agent_unverified_edits` and clears
+    nothing: a later no-op never hides an earlier failed edit.
     """
     if error:
         state.setdefault('agent_job_errors', []).append(
             {'action': action, 'operation_id': operation_id, 'error': error}
         )
+    elif action in EDIT_ACTIONS and not changed_scene(action, result):
+        state['agent_unverified_edits'] = state.get('agent_unverified_edits', 0) + 1
     elif action in EDIT_ACTIONS:
         state['agent_successful_edits'] = state.get('agent_successful_edits', 0) + 1
         pending = state.get('agent_job_errors') or []
@@ -236,11 +259,12 @@ def startup_error(log_text):
 
 
 def agent_failure(exit_code, message='', log_text='', blender_errors=(), expected_edit=False,
-                  successful_edits=0, agent=''):
+                  successful_edits=0, agent='', unverified_edits=0):
     """Return a failure reason when a CLI incorrectly exits zero.
 
     `blender_errors` are the errors not recovered by a later successful edit
-    (see record_job_outcome).
+    (see record_job_outcome). A run that was expected to edit and only ran scripts
+    with no detected change is not called a failure here; outcome_note says so.
     """
     if blender_errors:
         latest = blender_errors[-1]
@@ -266,6 +290,14 @@ def agent_failure(exit_code, message='', log_text='', blender_errors=(), expecte
         if reason:
             return f"{agent or 'The agent'} could not start: {reason.rstrip('.')}."
         return f'Agent exited with code {exit_code}.'
-    if expected_edit and not successful_edits:
+    if expected_edit and not successful_edits and not unverified_edits:
         return 'Agent finished without completing a Blender edit.'
     return None
+
+
+def outcome_note(expected_edit=False, successful_edits=0, unverified_edits=0):
+    """A short note for a finished run whose edits could not be confirmed, or ''."""
+    if expected_edit and not successful_edits and unverified_edits:
+        return ('No change to the scene was detected. The agent ran Blender scripts, but BlendRelay could not confirm '
+                'they changed anything; check the result.')
+    return ''

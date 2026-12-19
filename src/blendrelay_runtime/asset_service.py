@@ -50,7 +50,7 @@ class AssetService:
                     with self.lock:
                         policy().check(record,cached=True)
                         op_id='asset-'+job_id
-                        self._write_job(dict(operation_id=op_id,instance_id=instance_id,action='asset_import',
+                        self._enqueue(dict(operation_id=op_id,instance_id=instance_id,action='asset_import',
                             arguments=dict(asset_id=record['asset_id'],asset_scene=scene_key,**arguments),
                             fingerprint=job_id,status='queued',created_at=time.time()))
                     result={'operation_id':op_id,'status':'queued','asset':self.asset_broker.summary(record)}

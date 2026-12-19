@@ -20,7 +20,7 @@ runtime = blender = None
 with (root / 'runtime.log').open('w') as log, (root / 'blender.log').open('w') as blog:
     try:
         runtime = subprocess.Popen([sys.executable, '-m', 'blendrelay_runtime.cli', '--data-dir', str(root), 'serve'], env=env, stdout=log, stderr=log, startupinfo=startup)
-        blender = subprocess.Popen([r'C:\Program Files\Blender Foundation\Blender 4.5\blender.exe', '--factory-startup', '--python', str(project / 'tests/blender_general_live.py')], env=env, stdout=blog, stderr=blog, startupinfo=startup)
+        blender = subprocess.Popen([os.environ.get('BLENDRELAY_TEST_BLENDER', r'C:\Program Files\Blender Foundation\Blender 4.5\blender.exe'), '--factory-startup', '--python', str(project / 'tests/blender_general_live.py')], env=env, stdout=blog, stderr=blog, startupinfo=startup)
         client = Client(root, timeout=3)
         until = time.monotonic() + 45
         while True:
@@ -47,14 +47,19 @@ with (root / 'runtime.log').open('w') as log, (root / 'blender.log').open('w') a
 
         scene = run('inspect')
         assert scene['total'] == 3
-        edit = run('execute', dict(code="br.monkey('Live sculpture', location=(0,0,4))\nresult={'name':bpy.context.object.name}", label='Live sculpture', save_checkpoint=True))
+        edit = run('execute', dict(code="obj = br.cube('Live sculpture', location=(0,0,4))\nresult={'name':obj.name}", label='Live sculpture', save_checkpoint=True))
         assert edit['result']['name'] == 'Live sculpture'
+        assert edit['progress']['created_object_count'] == 1 and edit['progress']['changed']['count'] >= 1, edit['progress']
+        assert edit['progress']['checks']['status'] == 'unverified', edit['progress']['checks']
+        placed = run('execute', dict(code="obj = bpy.data.objects['Live sculpture']\nbr.place_on(obj, bpy.data.objects['Cube'])\n"
+                                      "result={'z': round(obj.matrix_world.translation.z, 4)}", label='Place on cube'))
+        assert placed['result']['z'] == 1.5 and placed['progress']['checks']['status'] == 'passed', placed
         assert len(run('versions')) == 2
         run('restore', {'version_id': edit['before']['version_id']})
         assert run('inspect')['total'] == 3
         shot = run('screenshot')
         assert shot['mime_type'] == 'image/png'
-        receipt = dict(ok=True, checks=['live socket', 'arbitrary code', 'before/after versions', 'restore reconnect', 'viewport screenshot'], root=str(root))
+        receipt = dict(ok=True, checks=['live socket', 'arbitrary code', 'change evidence', 'place_on postcondition', 'before/after versions', 'restore reconnect', 'viewport screenshot'], root=str(root))
         (root / 'result.json').write_text(json.dumps(receipt, indent=2))
         print(json.dumps(receipt))
     finally:
