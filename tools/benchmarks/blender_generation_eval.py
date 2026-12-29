@@ -147,14 +147,22 @@ def render_views(prefix):
     center, radius = (low + high) / 2, max((high - low).length / 2, .1)
     window, area, region = view3d()
     space = area.spaces.active
+    previous_shading = space.shading.type, space.shading.color_type, space.overlay.show_overlays
     space.shading.type = 'SOLID'
     space.shading.color_type = 'MATERIAL'
     space.overlay.show_overlays = False
     data = bpy.data.cameras.new('eval camera')
     data.lens = 50
+    data.sensor_fit = 'HORIZONTAL'
+    data.clip_start = min(.1, radius * .01)
+    data.clip_end = max(1000., radius * 10)
     camera = bpy.data.objects.new('eval camera', data)
     scene.collection.objects.link(camera)
     previous = scene.camera
+    render = scene.render
+    previous_settings = (render.resolution_x, render.resolution_y, render.resolution_percentage,
+                         render.filepath, render.image_settings.file_format)
+    previous_view = space.region_3d.view_perspective
     scene.camera = camera
     scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 960, 720, 100
     scene.render.image_settings.file_format = 'PNG'
@@ -163,7 +171,10 @@ def render_views(prefix):
         for angle in (35, 155, 275):
             a = math.radians(angle)
             direction = Vector((math.cos(a), math.sin(a), .55)).normalized()
-            camera.location = center + direction * radius * 3.6
+            # Fit the bounding sphere inside the narrower half-angle, including portrait pixels.
+            aspect = render.resolution_x * render.pixel_aspect_x / (render.resolution_y * render.pixel_aspect_y)
+            half = math.atan(data.sensor_width / (2 * data.lens * max(aspect, 1.0)))
+            camera.location = center + direction * (1.08 * radius / math.sin(half))
             camera.rotation_euler = (-direction).to_track_quat('-Z', 'Y').to_euler()
             path = OUT / f'{prefix}-{angle}.png'
             scene.render.filepath = str(path)
@@ -173,6 +184,10 @@ def render_views(prefix):
             paths.append(str(path))
     finally:
         scene.camera = previous
+        (render.resolution_x, render.resolution_y, render.resolution_percentage,
+         render.filepath, render.image_settings.file_format) = previous_settings
+        space.region_3d.view_perspective = previous_view
+        space.shading.type, space.shading.color_type, space.overlay.show_overlays = previous_shading
         bpy.data.objects.remove(camera, do_unlink=True)
         bpy.data.cameras.remove(data)
     return paths

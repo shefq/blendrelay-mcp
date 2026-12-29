@@ -237,7 +237,8 @@ class VerificationAgreement(unittest.TestCase):
 
 class ModelingHelperHints(unittest.TestCase):
     def test_hints_only_where_useful(self):
-        self.assertEqual(w.modeling_helpers(w.task(README_LAMP), README_LAMP), list(w.MODELING_HELPERS))
+        self.assertEqual(w.modeling_helpers(w.task(README_LAMP), README_LAMP),
+                         list(w.MODELING_HELPERS) + list(w.ASSEMBLY_HELPERS))
         self.assertIn('br.loft_profiles(', prompt_text(README_LAMP)[1])
         placing = 'Put the selected vase on the table'
         self.assertEqual(w.modeling_helpers(w.task(placing, 'AUTO', True), placing), ['place_on', 'fit_inside'])
@@ -277,14 +278,19 @@ class SpatialHelperHints(unittest.TestCase):
             for other in set(w.SPATIAL_HELPERS) - {name}:
                 self.assertNotIn(f'br.{other}(', text, (prompt, other))
 
-    def test_baseline_prompts_are_unchanged(self):
-        for prompt, selected in ((README_LAMP, False), ('Put the selected vase on the table', True),
-                                 ('Create a cute fox', False), ('Recolor the selected tree', True),
-                                 ('Create a modern office chair', False)):
+    def test_non_building_prompts_get_no_spatial_helpers(self):
+        for prompt, selected in (('Put the selected vase on the table', True),
+                                 ('Create a cute fox', False), ('Recolor the selected tree', True)):
             text = prompt_text(prompt, selected=selected)[1]
             for name in w.SPATIAL_HELPERS:
                 self.assertNotIn(f'br.{name}(', text, (prompt, name))
-        self.assertEqual(w.modeling_helpers(w.task(README_LAMP), README_LAMP), list(w.MODELING_HELPERS))
+
+    def test_made_object_builds_get_one_compact_assembly_line(self):
+        for prompt in (README_LAMP, 'Create a modern office chair'):
+            text = prompt_text(prompt)[1]
+            self.assertEqual(text.count(w.ASSEMBLY_LINE), 1, prompt)
+            for line in list(w.SPATIAL_HELPERS.values()) + list(w.VALIDATION_HELPERS.values()):
+                self.assertNotIn(line, text, prompt)  # The long per-helper lines are for explicit requests.
 
     def test_read_only_requests_get_no_spatial_helpers(self):
         for prompt in ('How are the selected posts distributed?', 'Inspect whether the crates are aligned'):
@@ -548,3 +554,61 @@ class ResultBudget(unittest.TestCase):
             out = server.tool_result('capture_viewport', {'operation_id': 'c', 'status': 'complete',
                                                           'result': {'image_path': str(path), 'mime_type': 'image/jpeg'}}, root)
             self.assertNotIn('image_budget', out['structuredContent']['result'])
+
+
+class OrdinaryBuildGuidance(unittest.TestCase):
+    """Ordinary generation prompts discover the assembly helpers and a staged component plan."""
+    ORDINARY = ('Make a desk lamp', 'Create a bike', 'Build a car', 'Model a wooden stool', 'Generate a robot',
+                'Create a windmill')
+
+    def test_ordinary_builds_name_every_assembly_helper_once(self):
+        for prompt in self.ORDINARY:
+            text = prompt_text(prompt)[1]
+            for name in w.ASSEMBLY_HELPERS + ('loft_profiles', 'connect_between'):
+                self.assertEqual(text.count(f'br.{name}('), 1, (prompt, name))
+            self.assertEqual(text.count(w.MODELING_INTRO), 1, prompt)
+            self.assertIn('COMPONENT PLAN', text, prompt)
+            self.assertIn('attaches to', text, prompt)
+
+    def test_assembly_line_is_compact(self):
+        full = sum(len(w.SPATIAL_HELPERS[name]) for name in ('align', 'match_dimensions', 'distribute'))
+        full += len(w.VALIDATION_HELPERS['validate_model'])
+        self.assertLess(len(w.ASSEMBLY_LINE), .7 * full)
+        self.assertLess(len(w.ASSEMBLY_LINE), 520)
+
+    def test_complex_builds_are_staged_simple_ones_are_not(self):
+        for prompt in ('Create a bike', 'Build a car', README_LAMP, 'Build a detailed desk lamp with several parts'):
+            text = prompt_text(prompt)[1]
+            self.assertIn('PROGRESSIVE CONSTRUCTION', text, prompt)
+            for marker in ('short separate execute_blender_python calls', 'br.validate_model', 'progress.mesh'):
+                self.assertIn(marker, text, (prompt, marker))
+        for prompt in ('Make a desk lamp', 'Model a wooden stool'):
+            self.assertNotIn('PROGRESSIVE CONSTRUCTION', prompt_text(prompt)[1], prompt)
+
+    def test_organic_edits_and_reads_get_no_component_plan(self):
+        for prompt, selected in (('Create a cute fox', False), ('Add three oak trees behind the house', False),
+                                 ('Recolor the selected tree', True), ('Make the selected chair 15% taller', True),
+                                 ('Inspect the scene', True), ('Animate the selected fox', True)):
+            text = prompt_text(prompt, selected=selected)[1]
+            for marker in ('COMPONENT PLAN', 'PROGRESSIVE CONSTRUCTION', w.ASSEMBLY_LINE):
+                self.assertNotIn(marker, text, (prompt, marker))
+
+    def test_heavy_organic_work_is_split_into_separate_calls(self):
+        staging = w.ORGANIC_SECTIONS['staging']
+        for prompt in ('Create a cute fox sitting on a mossy rock.', 'Add three oak trees behind the house',
+                       'Create a mountain landscape with a forest'):
+            description = w.task(prompt)
+            self.assertIn('staging', w.organic_sections(description, prompt), prompt)
+            for visual in (True, False):
+                self.assertIn(staging, w.guidance(description, prompt, visual=visual), prompt)
+        self.assertIn('own short execute_blender_python call', staging)
+        self.assertIn('Never chain several heavy recipes in one script', staging)
+        for prompt, selected in (('Recolor the selected tree', True), ('Animate the selected fox', True),
+                                 ('Make a desk lamp', False)):
+            self.assertNotIn(staging, prompt_text(prompt, selected=selected)[1], prompt)
+
+    def test_explicit_layout_edits_still_get_only_their_full_line(self):
+        text = prompt_text('Distribute the selected posts along X', selected=True)[1]
+        self.assertIn(w.SPATIAL_HELPERS['distribute'], text)
+        self.assertNotIn(w.ASSEMBLY_LINE, text)
+        self.assertNotIn('COMPONENT PLAN', text)

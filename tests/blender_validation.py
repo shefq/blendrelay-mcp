@@ -261,12 +261,16 @@ for prompt, selected in (('Build a desk assembly and validate the parts', False)
 LAMP = ('Create a studio product shot of a sculptural desk lamp. Give it a deep teal enamel\nshade, brushed brass hinges, '
         'an ivory ceramic base and a warm diffuser. Stage it on a\ncharcoal plinth with soft lighting and a three-quarter '
         'camera. Keep the parts separately\neditable in Blender.')
-for prompt, requested in (('Build a desk lamp', 'AUTO'), (LAMP, 'AUTO'), ('Create a sports car with studio lighting', 'AUTO'),
-                          ('Make the selected chair 15% taller', 'AUTO'), ('Add a bevel to the selected edges', 'AUTO'),
+# Ordinary made-object builds name it in the compact assembly line.
+for prompt in ('Build a desk lamp', LAMP, 'Create a sports car with studio lighting', 'Make a wooden stool', 'Create a bike'):
+    for selected in (False, True):
+        assert hinted(prompt, selected), (prompt, selected)
+        assert w.ASSEMBLY_LINE in w.guidance(w.task(prompt, 'AUTO', selected), prompt), (prompt, selected)
+for prompt, requested in (('Make the selected chair 15% taller', 'AUTO'), ('Add a bevel to the selected edges', 'AUTO'),
                           ('Inspect the scene', 'AUTO'), ('Recolor the selected tree', 'AUTO'),
                           ('Animate the selected fox', 'AUTO'), ('Create a cute fox sitting on a mossy rock.', 'AUTO'),
                           ('Add three oak trees behind the house', 'AUTO'), ('Rig this selected character', 'AUTO'),
-                          ('Add cloth simulation', 'AUTO'), ('Make a wooden stool', 'AUTO'),
+                          ('Add cloth simulation', 'AUTO'),
                           ('Create a forest with a lake', 'EDIT'), ('Recolor the selected tree', 'BUILD')):
     for selected in (False, True):
         assert not hinted(prompt, selected, requested), (prompt, selected)
@@ -274,5 +278,5 @@ assert not hinted('Inspect whether the assembly is valid', True), 'read-only req
 assert len(w.VALIDATION_HELPERS['validate_model']) < 300
 server = (Path(__file__).resolve().parents[1] / 'src' / 'blendrelay_mcp' / 'server.py').read_text(encoding='utf-8')
 assert 'validate_model' not in server, 'no new MCP tool'
-print('[validation] routing: explicit intent only, 15 benchmark prompts unchanged, no new tool', flush=True)
+print('[validation] routing: made-object builds and explicit intent only, no new tool', flush=True)
 print('[validation] all passed', flush=True)

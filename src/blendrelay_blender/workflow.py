@@ -122,9 +122,10 @@ ORGANIC FORMS:
 The `br` recipes inside execute_blender_python are the fast path: one call does what takes hundreds of lines by hand, so use them for the base and spend your own modelling on what they do not cover. Positions are world space; each recipe returns its object and replaces an object of the same name, so a shape is corrected by calling it again with other numbers. New objects go into the active collection.
 """,
     'bodies': """Bodies (a creature or character must not be left as separate stacked primitives: finish it as one continuous surface):
-- br.blob(name, balls, resolution=110, smooth=10, material=None): one smooth body from overlapping volumes, for heads, torsos, muzzles, cheeks, paws and toes. balls = [(x, y, z, r) or (x, y, z, rx, ry, rz) or with three more numbers for rotation in degrees].
+- br.blob(name, balls, resolution=110, smooth=10, material=None): one smooth body from overlapping volumes, for heads, torsos, muzzles, cheeks, paws and toes. balls = [(x, y, z, r) or (x, y, z, rx, ry, rz) or with three more numbers for rotation in degrees]. Use a few dozen balls, not rows of hundreds: limbs, tails and necks are br.skin_body chains.
 - br.skin_body(name, chains, mirror=False, subdivision=2, material=None): tubes whose thickness changes along their length and that join smoothly, for limbs, tails, necks, ears, horns and fingers. chains = {'spine': [(x, y, z, radius), ...], 'leg': [...]}; chains that share a point are joined there; mirror=True copies everything across X.
 - br.fuse(objects, name, resolution=120, smooth=8, material=None): joins overlapping parts (blobs, skin bodies, ordinary primitives) into one seamless surface and removes the parts. Parts must overlap. Raise smooth for softer joins and resolution for finer detail.
+- Work limits: blob and fuse refuse resolution over 256, smooth over 50 or more than 1000 balls, and quads more than 4000 faces or a body over 80,000 faces, with an error saying what to lower. Pass high_detail=True only when the user asked for high detail or a high-poly result; otherwise lower the numbers.
 """,
     'materials': """Natural colour:
 - br.natural_material(name, color, kind='skin', variation=.3, top=None, top_amount=.5): a material whose colour drifts in patches and whose surface has fine relief, in place of one flat colour. kind is 'fur', 'skin', 'scales', 'bark', 'leaf', 'moss', 'grass', 'rock', 'soil', 'sand', 'snow' or 'wood'. top=(r, g, b) lays a second colour on whatever faces upward: moss on a rock, snow on a branch.
@@ -133,7 +134,7 @@ The `br` recipes inside execute_blender_python are the fast path: one call does 
 """,
     'surface': """Working a surface (on a fused body or any fine mesh):
 - br.sculpt(obj, kind='inflate', center=None, radius=None, strength=.3, direction=None, mirror=False): reshapes part of a surface like a soft brush, fading from center to radius. 'inflate' swells (negative strength hollows: eye sockets, dimples, a navel), 'push' moves along direction (a brow ridge, a snout pulled forward), 'smooth' evens out, 'flatten' presses flat, 'pinch' sharpens a ridge or crease. mirror=True does both sides. Use it for cheeks, brows, muscles, knuckles and folds instead of adding more balls.
-- br.quads(obj, faces=4000): rebuilds a dense body as a light mesh of even four-sided faces; call it before paint, tint and details, when the body will be rigged, exported or must be light. Returns False when Blender cannot do it. br.unwrap(obj): gives a mesh a UV map for image textures.
+- br.quads(obj, faces=4000): rebuilds a dense body as a light mesh of even four-sided faces. It is slow (Quadriflow): skip it by default, since paint, tint, sculpt, details and renders work on the fused body; use it, before paint, tint and details, only when the body will be rigged, exported or must be light. Returns False when Blender cannot do it. br.unwrap(obj): gives a mesh a UV map for image textures.
 """,
     'rigging': """Posing and animation:
 - br.rig(name, body, bones, mirror=False): a skeleton weighted to the body so that it can be posed and animated. bones = {'spine': [(x, y, z), ...], 'arm': [...]}; a chain that starts on a joint of another grows from it; bones are named 'spine 1', 'arm 2.L'. Pose with rig.pose.bones[name].rotation_euler after setting rotation_mode='XYZ'. Use it when the request asks for a pose change or animation of a fused body. Rig last: eyes, mouth, claws and other details already attached to the body then follow the nearest bone by themselves, and a chain that starts on no joint hangs from the nearest bone.
@@ -164,7 +165,9 @@ The `br` recipes inside execute_blender_python are the fast path: one call does 
     'checks': """Checks:
 - br.check(objects=None, ground=0, budget=400000): measures what a picture hides and returns {'faces', 'drawn', 'objects', 'problems'}: parts that float free of everything, the weight of the scene, pieces and holes per object. Run it once before you finish, put its result in `result`, and fix what 'problems' lists.
 - Seeing your work: pass look="around" to execute_blender_python to get six views around the subject (front, front right, back right, back, left, above) in one picture with the result of that same step, look="camera" for a quick render through the scene camera with lights, sky and mist, or look="viewport"; look_only=[names] shows those objects alone. This replaces a separate capture_viewport call, which takes the same choices as view= and only=. Look around a creature once after the fuse and once after the details: faults hide on the far side.
-- After a step that creates objects, the result's progress.problems lists what floats or is too heavy without your asking; fix those before going on.
+- After a step that creates objects, the result's progress.problems lists what floats or is too heavy without your asking, and progress.mesh lists mesh faults (open edges, inside-out shells, zero-area faces, unmerged vertices) of the objects the step made or changed; fix those before going on.
+""",
+    'staging': """Heavy organic work runs in stages, each its own short execute_blender_python call, so Blender stays responsive between them: 1) block the volumes, 2) one fuse (and br.quads only if the body is to be rigged or exported), 3) sculpt and paint, 4) details; for scenes, one terrain, one forest or one dense scatter per call. Never chain several heavy recipes in one script. After each call read progress.problems and progress.mesh and fix them before the next stage; a slow stage is split, not retried larger.
 """,
     'creature_workflow': """For a creature or character: settle the proportions and the pose first; block every body part, toes and fingers included, so that neighbours overlap; fuse them into one surface; paint the colour regions. Then do a detail pass, which is what makes it look finished: eyes with br.eyes, a mouth, nostrils, claws or teeth, and the marks of its kind (belly bands, back plates, spots, inner ears, whiskers). Look at it from the front and from the side, and correct proportions by rebuilding with other numbers. The fused body is one ordinary mesh that can be rigged and edited later.
 """,
@@ -267,7 +270,8 @@ _MEASURE_AXIS = {'taller': ('z', 1), 'higher': ('z', 1), 'shorter': ('z', -1), '
 DOMAINS = (
     ('vehicle', r"\b(cars?|trucks?|bus(es)?|bikes?|bicycles?|motorcycles?|motorbikes?|scooters?|vehicles?|planes?|"
                 r"aircraft|airplanes?|aeroplanes?|jets?|helicopters?|drones?|boats?|ships?|yachts?|trains?|tanks?|"
-                r"spaceships?|spacecraft|rockets?|vans?|tractors?|karts?)\b"),
+                r"spaceships?|spacecraft|rockets?|vans?|tractors?|karts?|wagons?|carts?|wheelbarrows?|skateboards?|"
+                r"strollers?|submarines?|forklifts?|excavators?)\b"),
     ('building', r"\b(houses?|buildings?|towers?|castles?|rooms?|interiors?|apartments?|offices?|villas?|cabins?|"
                  r"churche?s?|bridges?|walls?|windows?|doors?|facades?|façades?|roofs?|kitchens?|bathrooms?|"
                  r"architecture|skyscrapers?|temples?|barns?|sheds?|garages?|streets?|city|cities|shelf|shelves|"
@@ -277,7 +281,9 @@ DOMAINS = (
                 r"benches?|beds?|clocks?|guitars?|robots?|toys?|gadgets?|devices?|controllers?|keyboards?|monitors?|"
                 r"laptops?|bags?|shoes?|sneakers?|jewel(le)?ry|rings?|pens?|knives|knife|tools?|helmets?|"
                 r"weapons?|swords?|props?|containers?|crates?|barrels?|plinths?|pedestals?|vessels?|bowls?|"
-                r"plates?|teapots?|faucets?)\b"),
+                r"plates?|teapots?|faucets?|lanterns?|chandeliers?|fans?|dressers?|wardrobes?|drawers?|"
+                r"umbrellas?|backpacks?|microphones?|radios?|televisions?|tvs?|computers?|printers?|consoles?|"
+                r"trophies|trophy|mailbox(es)?|machines?|gears?|hammers?|easels?|pianos?|drums?)\b"),
     ('character', CREATURE),
     ('trees', TREES),
     ('plants', PLANTS),
@@ -499,6 +505,8 @@ def organic_sections(description, prompt=''):
         if subjects & {'trees', 'plants', 'terrain'} or (
                 (creature or nature) and re.search(r"\b(outdoors?|sunlight|daylight|sun|sky)\b", text, re.I)):
             wanted.add('outdoor')
+        if creature or subjects & {'trees', 'plants', 'terrain'}:
+            wanted.add('staging')  # Fusing, remeshing and growing are the heavy steps: one per call.
     elif category in ('ANIMATION', 'RIGGING') or action in ('animate', 'rig'):
         if creature:
             wanted.add('rigging')
@@ -557,17 +565,57 @@ VALIDATION_HELPERS = {
 }
 _VALIDATE = re.compile(r"\b(validat\w*|assembl\w*|floating parts?|interpenetrat\w*|penetrat\w*"
                        r"|(?:check|verify|fix) (?:the |all |any )?(?:gaps?|contacts?|fit))\b", re.I)
+# Assembly helpers every made-object build can use. Creation prompts get them in one compact line;
+# an explicit layout or validation request still gets the full line of the helper it names.
+ASSEMBLY_HELPERS = ('align', 'match_dimensions', 'distribute', 'validate_model')
+ASSEMBLY_LINE = ("- Assembly: br.align(obj, target, axes='Z', anchor='MIN', target_anchor='MAX') seats a part on another's "
+                 "bounds (axes='X'/'Y' for side contacts, offset for clearance); br.match_dimensions(obj, target, axes='X') "
+                 "makes repeated parts equal; br.distribute(objects, axis='X') spaces a row evenly; "
+                 "br.validate_model(parts, dimensions={name: (x, y, z)}, gaps=[(lower, upper, 'Z', 0)]) checks the "
+                 "standing assembly (repair=True only for intended upper-part gaps).")
+HARD_SUBJECTS = {'product', 'vehicle', 'building'}
+ORGANIC_SUBJECTS = {'character', 'trees', 'plants', 'rocks', 'terrain'}
+COMPONENT_PLAN = ("COMPONENT PLAN: before the first build call, list the parts in your reasoning (no tool call) as "
+                  "name | shape or helper | size in m | attaches to (part and side) | material, and name the objects "
+                  "exactly as planned.")
+PROGRESSIVE_BUILD = ("PROGRESSIVE CONSTRUCTION: build in short separate execute_blender_python calls of a few parts "
+                     "each: 1) rough blocks of every part at final size and place; 2) seat and size them (br.align, "
+                     "br.place_on, br.match_dimensions, br.distribute); 3) br.validate_model with the planned dimensions "
+                     "and contact gaps, fixing its issues; 4) detail, bevels and materials one part group per call. After "
+                     "each call read progress.checks, progress.problems and progress.mesh and fix them before the next "
+                     "stage; split a failing step instead of rewriting everything.")
+_COMPLEX = re.compile(r"\b(detailed|complex|intricate|realistic|high[- ]?detail|complete|fully|assembl\w*|mechanism|"
+                      r"interior|scene|multiple|several|parts|components)\b", re.I)
+
+
+def hard_surface_build(description):
+    """Whether the task builds a made object (product, vehicle, building, or an object no domain names)."""
+    if description['read_only'] or not is_creation(description['category']):
+        return False
+    subjects = set(description['subjects'])
+    if subjects & HARD_SUBJECTS:
+        return True
+    return not subjects and description['scope'] != 'region'
+
+
+def complex_build(description, prompt=''):
+    """Whether a made-object build is large enough to plan in stages."""
+    if not hard_surface_build(description):
+        return False
+    subjects = set(description['subjects'])
+    return bool(subjects & {'vehicle', 'building'} or len(subjects) > 1 or len(description['secondary']) >= 2
+                or _COMPLEX.search(prompt or '') or len(prompt or '') > 160)
 
 
 def modeling_helpers(description, prompt=''):
-    """The helper lines a task can use: the construction set for made objects and buildings, placement for
-    placing edits, and a spatial helper only when the request explicitly asks for that layout."""
+    """The helper lines a task can use: construction and assembly sets for made objects and buildings, placement
+    for placing edits, and a spatial helper on edits only when the request explicitly asks for that layout."""
     if description['read_only']:
         return []
     names = []
-    category, subjects = description['category'], set(description['subjects'])
-    if is_creation(category) and subjects & {'product', 'vehicle', 'building'}:
-        names = list(MODELING_HELPERS)
+    category = description['category']
+    if hard_surface_build(description):
+        names = list(MODELING_HELPERS) + list(ASSEMBLY_HELPERS)
     elif category == 'EDIT' and (_PLACING.search(prompt or '') or description['scope'] == 'region'):
         names = ['place_on', 'fit_inside']
     elif is_creation(category) and description['scope'] == 'region':
@@ -576,7 +624,7 @@ def modeling_helpers(description, prompt=''):
         names += [name for name, pattern in _SPATIAL.items() if pattern.search(prompt or '')]
         if _VALIDATE.search(prompt or ''):
             names.append('validate_model')
-    return names
+    return list(dict.fromkeys(names))
 
 
 CHECK_RULES = {
@@ -633,13 +681,19 @@ def guidance(description, prompt='', visual=True):
                 lines.append(DOMAIN_CUES[domain])
         if set(subjects) & {'trees', 'plants'}:
             lines.append(DOMAIN_CUES['nature'])
+        if hard_surface_build(description):
+            lines.append(COMPONENT_PLAN)
+            if complex_build(description, prompt):
+                lines.append(PROGRESSIVE_BUILD)
     rules = CHECK_RULES if visual else {**CHECK_RULES, **CHECK_RULES_NO_IMAGES}
     lines.append(rules.get(description['check'], rules['structure']))
     text = '\nTASK FOCUS:\n' + '\n'.join(lines) + '\n'
     helpers = modeling_helpers(description, prompt)
     if helpers:
-        text += MODELING_INTRO + '\n'.join(MODELING_HELPERS.get(name) or SPATIAL_HELPERS.get(name)
-                                         or VALIDATION_HELPERS[name] for name in helpers) + '\n'
+        assembly = is_creation(category) and all(name in helpers for name in ASSEMBLY_HELPERS)
+        shown = [MODELING_HELPERS.get(name) or SPATIAL_HELPERS.get(name) or VALIDATION_HELPERS[name]
+                 for name in helpers if not (assembly and name in ASSEMBLY_HELPERS)]
+        text += MODELING_INTRO + '\n'.join(shown + ([ASSEMBLY_LINE] if assembly else [])) + '\n'
     sections = organic_sections(description, prompt)
     if sections and sections[0] != 'recipes':
         text += 'Helpers in execute_blender_python (`br`, world space):\n'

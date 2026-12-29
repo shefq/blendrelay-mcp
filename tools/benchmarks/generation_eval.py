@@ -35,6 +35,11 @@ TIMEOUT = 1200
 
 def agent_report(root):
     """Tool calls, errors, turns, cost and model from the Claude Code stream-json logs of one run."""
+    if __package__:
+        from .session_usage import account_turn
+    else:
+        from session_usage import account_turn
+    previous = {}
     runs = []
     for log in sorted(Path(root).glob('workspaces/*/agent_runs/*.log'), key=lambda p: p.stat().st_mtime):
         run = {'log': log.name, 'tools': {}, 'tool_errors': 0, 'error_samples': []}
@@ -62,7 +67,7 @@ def agent_report(root):
                         run['error_samples'].append(text[:300])
             if data.get('type') == 'result':
                 usage = data.get('usage') or {}
-                run.update(cost_usd=data.get('total_cost_usd'), duration_s=round((data.get('duration_ms') or 0) / 1000, 1),
+                run.update(cost_usd=account_turn(data, previous).get('total_cost_usd'), duration_s=round((data.get('duration_ms') or 0) / 1000, 1),
                            turns=data.get('num_turns'), is_error=data.get('is_error'),
                            input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'),
                            cache_read_tokens=usage.get('cache_read_input_tokens'),

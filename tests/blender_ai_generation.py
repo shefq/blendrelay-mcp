@@ -885,7 +885,35 @@ bpy.context.object.name = 'Hanging lamp'  # The user's own floating object.
 floating = real_execute(str(root), "bpy.ops.mesh.primitive_uv_sphere_add(radius=.2, location=(-10, -10, 6))", 'Float')
 assert all('Hanging lamp' not in line for line in floating['progress'].get('problems', [])), floating['progress']
 assert any(line.startswith('Candidate') and 'floats' in line for line in floating['progress'].get('problems', [])), floating['progress']
-print('[ai-generation] E. diagnostics: bounded helper checks, change evidence, floating labelled as a candidate', flush=True)
+# Mesh diagnostics: only what the job created or reshaped, read-only, bounded and honest about caps.
+from blendrelay_blender import mesh_diagnostics
+assert 'mesh' not in plain['progress'], plain['progress']
+assert result['progress']['mesh']['complete'] and result['progress']['mesh']['checked'] >= 9, result['progress']['mesh']
+flip = ("import bpy\nv = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]\n"
+        "f = [(0,3,2,1),(4,5,6,7),(0,1,5,4),(2,3,7,6),(0,4,7,3),(1,2,6,5)]\n"
+        "me = bpy.data.meshes.new('Shell')\nme.from_pydata(v, [], [tuple(reversed(x)) for x in f])\nme.update()\n"
+        "bpy.context.collection.objects.link(bpy.data.objects.new('Shell', me))")
+shell = real_execute(str(root), flip, 'Inside out')
+report = shell['progress']['mesh']
+assert {'object': 'Shell', 'code': 'inside_out', 'count': 1} in report['issues'], report
+assert 'inside_out' in report['hints'] and all(item['object'] != 'Hanging lamp' for item in report['issues']), report
+assert len(bpy.data.objects['Shell'].data.vertices) == 8, 'diagnostics changed the mesh'
+before_order = [tuple(p.vertices) for p in bpy.data.objects['Shell'].data.polygons]
+reshaped = real_execute(str(root), "me = bpy.data.objects['Floor'].data\nme.vertices[0].co.z += .01\nme.update()\n"
+                                   "bpy.context.view_layer.update()", 'Reshape floor')
+assert any(item['object'] == 'Floor' and item['code'] == 'open_edges' for item in reshaped['progress']['mesh']['issues']), reshaped['progress']
+assert [tuple(p.vertices) for p in bpy.data.objects['Shell'].data.polygons] == before_order
+budget = mesh_diagnostics.MAX_ELEMENTS
+mesh_diagnostics.MAX_ELEMENTS = 50
+try:
+    heavy = real_execute(str(root), "bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, location=(20, 0, 1))", 'Heavy')
+finally:
+    mesh_diagnostics.MAX_ELEMENTS = budget
+report = heavy['progress']['mesh']
+assert not report['complete'] and report['skipped_reason'] == ['size limit'] and report['checked'] == 0, report
+assert len(json.dumps(heavy['progress'])) < 2500, len(json.dumps(heavy['progress']))
+print('[ai-generation] E. diagnostics: bounded helper checks, change evidence, floating labelled as a candidate, '
+      'read-only mesh report', flush=True)
 ui.capture_selection_views, general.screenshot, general.checkpoint, ui.start_agent = real_capture, real_screenshot, real_checkpoint, real_start
 ui.subprocess, ui.ensure_connected, ui.run_agent_reader = real_subprocess, real_connect, real_reader
 

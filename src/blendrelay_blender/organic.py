@@ -93,15 +93,64 @@ def _rough(point, scale, seed, octaves=4):
     return noise.fractal(Vector(point) * scale + Vector((seed * 13.7, seed * 7.3, seed * 3.1)), 1.0, 2.0, octaves)
 
 
-def _one_skin(bm, name, resolution, smooth, material, target):
-    """Finish loose, overlapping volumes as one smooth closed surface with its origin under its middle."""
-    low = Vector(tuple(min(v.co[i] for v in bm.verts) for i in range(3)))
-    high = Vector(tuple(max(v.co[i] for v in bm.verts) for i in range(3)))
+# Work limits. Past these a single call can hold Blender's UI for minutes, so the call is
+# refused up front with what to change; high_detail=True, for a user who asked for high
+# detail, raises them to the second number.
+BLOB_BALLS = (1000, 4000)
+REMESH_RESOLUTION = (256, 512)
+SMOOTH_ITERATIONS = (50, 200)
+QUADS_FACES = (4000, 100000)
+QUADS_SOURCE_FACES = (80000, 1500000)
+
+
+def _limit(value, limits, high_detail, what, advice):
+    if not isinstance(high_detail, bool):
+        raise ValueError('high_detail must be True or False')
+    allowed = limits[1] if high_detail else limits[0]
+    if value <= allowed:
+        return
+    if high_detail or value > limits[1]:
+        raise ValueError(f'{what} is {value:,}, over the most of {limits[1]:,}; {advice}')
+    raise ValueError(f'{what} is {value:,}, over the safe {limits[0]:,} for one call, which would keep Blender busy for '
+                     f'a long time; {advice}, or pass high_detail=True only if the user asked for high detail')
+
+
+def _check_skin(resolution, smooth, high_detail):
+    smooth = 0 if smooth is None or isinstance(smooth, bool) else smooth
+    for label, value in (('resolution', resolution), ('smooth', smooth)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f'{label} must be a number')
+    if resolution <= 0 or smooth < 0:
+        raise ValueError('resolution must be positive and smooth must not be negative')
+    _limit(resolution, REMESH_RESOLUTION, high_detail, 'resolution', 'lower resolution and add detail with br.sculpt')
+    _limit(int(smooth), SMOOTH_ITERATIONS, high_detail, 'smooth', 'lower smooth')
+
+
+_SPHERE = []
+
+
+def _sphere():
+    """The ball every blob volume is a copy of, made once: (points, faces) of a unit UV sphere."""
+    if not _SPHERE:
+        bm = bmesh.new()
+        try:
+            bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=14, radius=1.0)
+            bm.verts.index_update()
+            _SPHERE.append(([v.co.copy() for v in bm.verts], [tuple(v.index for v in f.verts) for f in bm.faces]))
+        finally:
+            bm.free()
+    return _SPHERE[0]
+
+
+def _one_skin(mesh, name, resolution, smooth, material, target):
+    """Finish loose, overlapping volumes in `mesh` as one smooth closed surface with its origin under its middle."""
+    from array import array
+    points = array('f', [0.0]) * (3 * len(mesh.vertices))
+    mesh.vertices.foreach_get('co', points)
+    low = Vector(tuple(min(points[i::3]) for i in range(3)))
+    high = Vector(tuple(max(points[i::3]) for i in range(3)))
     origin = Vector(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z))
-    bmesh.ops.translate(bm, verts=bm.verts, vec=-origin)
-    mesh = bpy.data.meshes.new(name)
-    bm.to_mesh(mesh)
-    bm.free()
+    mesh.transform(Matrix.Translation(-origin))
     _remove(name)
     obj = _new(name, mesh, target, origin)
     remesh = obj.modifiers.new('One surface', 'REMESH')
@@ -224,24 +273,39 @@ def natural_material(name, color, kind='skin', variation=.3, relief=None, top=No
 
 # ---------------------------------------------------------------- bodies
 
-def blob(name, balls, resolution=110, smooth=10, material=None, target=None):
+def blob(name, balls, resolution=110, smooth=10, material=None, target=None, high_detail=False):
     """One smooth body from overlapping round volumes: heads, torsos, muzzles, paws, clouds.
 
     balls: [(x, y, z, radius)] or [(x, y, z, rx, ry, rz)] for a stretched ball, with three
     more numbers for its rotation in degrees. Where balls overlap they merge without a seam.
     `resolution` is the detail across the longest side; `smooth` rounds the joins (0 keeps creases).
+    Very many balls or a very high resolution are refused unless `high_detail=True`.
     """
+    from itertools import islice
+    balls = list(islice(balls, BLOB_BALLS[1 if high_detail else 0] + 1))
     if not balls:
         raise ValueError('balls must not be empty')
-    bm = bmesh.new()
-    for ball in balls:
+    _limit(len(balls), BLOB_BALLS, high_detail, 'the number of balls',
+           'use fewer, larger balls, and br.skin_body for limbs, tails and necks instead of rows of balls')
+    _check_skin(resolution, smooth, high_detail)
+    chosen = _material(material, f'{name} Material', (.8, .8, .8, 1)) if material else None
+    template, faces = _sphere()
+    # Every ball is a transformed copy of one sphere, built in one go: making each with a BMesh
+    # operator grows slower with every ball already in the mesh.
+    points, polygons = [], []
+    for number, ball in enumerate(balls):
+        if len(ball) not in (4, 6, 9) or not all(math.isfinite(v) for v in ball):
+            raise ValueError(f'ball {number} needs 4, 6 or 9 finite numbers')
         rest = list(ball[3:])
         radii = rest[:3] if len(rest) >= 3 else [rest[0]] * 3
         turn = [math.radians(angle) for angle in rest[3:6]] if len(rest) >= 6 else (0, 0, 0)
         matrix = Matrix.Translation(ball[:3]) @ Euler(turn).to_matrix().to_4x4() @ Matrix.Diagonal((*radii, 1))
-        bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=14, radius=1.0, matrix=matrix)
-    return _one_skin(bm, name, resolution, smooth, _material(material, f'{name} Material', (.8, .8, .8, 1)) if material else None,
-                     target)
+        points.extend(matrix @ point for point in template)
+        start = number * len(template)
+        polygons.extend(tuple(start + index for index in face) for face in faces)
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(points, [], polygons)
+    return _one_skin(mesh, name, resolution, smooth, chosen, target)
 
 
 def skin_body(name, chains, mirror=False, subdivision=2, material=None, target=None):
@@ -298,15 +362,17 @@ def skin_body(name, chains, mirror=False, subdivision=2, material=None, target=N
     return obj
 
 
-def fuse(objects, name, resolution=120, smooth=8, material=None, keep=False, target=None):
+def fuse(objects, name, resolution=120, smooth=8, material=None, keep=False, target=None, high_detail=False):
     """Join any overlapping objects into one continuous smooth surface, as if modelled from one piece of clay.
 
     Use it on a body blocked out from blobs, skin bodies and ordinary primitives. The parts
     are removed unless `keep=True`. The result has one material; colour regions with `paint`.
+    A very high resolution is refused unless `high_detail=True`.
     """
     sources = [_object(item) for item in objects]
     if not sources:
         raise ValueError('objects must not be empty')
+    _check_skin(resolution, smooth, high_detail)
     bpy.context.view_layer.update()
     graph = bpy.context.evaluated_depsgraph_get()
     bm = bmesh.new()
@@ -321,11 +387,14 @@ def fuse(objects, name, resolution=120, smooth=8, material=None, keep=False, tar
         bm.free()
         raise ValueError('the objects have no geometry')
     chosen = _material(material, '', (.8, .8, .8, 1)) if material else first
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
     if not keep:
         for source in sources:
             if source.name != name:
                 _remove(source.name)
-    return _one_skin(bm, name, resolution, smooth, chosen, target)
+    return _one_skin(mesh, name, resolution, smooth, chosen, target)
 
 
 def paint(obj, material, center=None, radius=None, facing=None, sharpness=.5):
@@ -1464,6 +1533,56 @@ def _ready(obj):
     return obj
 
 
+def _local_stroke(mesh, world, back, spots, aims, radius, kind, strength):
+    """Bulk access for dense localized brushes. Commit coordinates only after all strokes succeed."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    count = len(mesh.vertices)
+    xyz = np.empty((count, 3), dtype=np.float32)
+    mesh.vertices.foreach_get('co', xyz.ravel())
+    moving = np.zeros(count, dtype=bool)
+    transform = np.asarray(world, dtype=np.float32)
+    edges = None
+    for spot, aim in zip(spots, aims):
+        delta = np.einsum('ij,kj->ki', transform[:3, :3], xyz)
+        delta += transform[:3, 3]
+        delta -= np.asarray(spot, dtype=np.float32)
+        dist2 = np.einsum('ij,ij->i', delta, delta)
+        ids = np.flatnonzero(dist2 < radius * radius)
+        if not len(ids):
+            continue
+        moving[ids] = True
+        weight = (1 - dist2[ids, None] / (radius * radius)) ** 2
+        if kind == 'smooth':
+            if edges is None:
+                edges = np.empty((len(mesh.edges), 2), dtype=np.int32)
+                mesh.edges.foreach_get('vertices', edges.ravel())
+            # Include neighbors outside the brush. Each pass reads the previous pass in full.
+            lookup = np.full(count, -1, dtype=np.int32)
+            lookup[ids] = np.arange(len(ids))
+            a, b = edges.T
+            left, right = lookup[a] >= 0, lookup[b] >= 0
+            rows = np.concatenate((lookup[a[left]], lookup[b[right]]))
+            neighbors = np.concatenate((b[left], a[right]))
+            degree = np.maximum(1, np.bincount(rows, minlength=len(ids)))[:, None]
+            factor = weight * min(1., max(0., strength))
+            for _ in range(4):
+                total = np.column_stack([np.bincount(rows, weights=xyz[neighbors, j], minlength=len(ids))
+                                         for j in range(3)])
+                xyz[ids] += (total / degree - xyz[ids]) * factor
+        elif kind == 'push':
+            xyz[ids] += np.asarray(back.to_3x3() @ aim) * (strength * radius * weight)
+        else:  # Pinch commutes with the affine transform.
+            xyz[ids] += (np.asarray(back @ spot) - xyz[ids]) * (min(1., max(-1., strength)) * .6 * weight)
+    if moving.any():
+        mesh.vertices.foreach_set('co', xyz.ravel())
+        mesh.update()
+        bpy.context.view_layer.update()
+    return int(moving.sum())
+
+
 def sculpt(obj, kind='inflate', center=None, radius=None, strength=.3, direction=None, mirror=False):
     """Reshape part of a surface as a soft brush would, fading out from `center` to `radius`.
 
@@ -1490,6 +1609,12 @@ def sculpt(obj, kind='inflate', center=None, radius=None, strength=.3, direction
         across = world.translation.x
         spots.append(Vector((2 * across - center[0], center[1], center[2])))
         aims.append(Vector((-aims[0].x, aims[0].y, aims[0].z)) if aims[0] is not None else None)
+    if (kind in ('smooth', 'push', 'pinch') and center is not None and radius > 0
+            and len(obj.data.vertices) >= 10000 and not obj.data.shape_keys
+            and obj.mode == 'OBJECT' and abs(world.to_3x3().determinant()) > 1e-10):
+        count = _local_stroke(obj.data, world, back, spots, aims, radius, kind, strength)
+        if count is not None:
+            return count
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     bm.normal_update()
@@ -1567,6 +1692,13 @@ def tint(obj, color, center=None, radius=None, facing=None, soft=.5, amount=1.0)
     towards = Vector(facing).normalized() if facing is not None else None
     soft = max(1e-4, min(1.0, soft))
     wanted = Vector(color[:3])
+    # Writing a color can invalidate Blender's normal cache. Tint never moves
+    # vertices, so read normals once before interleaving reads with color writes.
+    normals = None
+    if towards is not None and len(mesh.vertices):
+        from array import array
+        normals = array('f', [0.0]) * (3 * len(mesh.vertices))
+        mesh.vertices.foreach_get('normal', normals)
     done = 0
     for vert in mesh.vertices:
         weight = 1.0
@@ -1575,7 +1707,9 @@ def tint(obj, color, center=None, radius=None, facing=None, soft=.5, amount=1.0)
             far = math.sqrt((offset.x / reach.x) ** 2 + (offset.y / reach.y) ** 2 + (offset.z / reach.z) ** 2)
             weight *= max(0.0, min(1.0, (1 - far) / soft))
         if towards is not None and weight:
-            weight *= max(0.0, min(1.0, ((turn @ vert.normal).normalized().dot(towards) + soft) / (2 * soft)))
+            start = 3 * vert.index
+            normal = Vector(normals[start:start + 3])
+            weight *= max(0.0, min(1.0, ((turn @ normal).normalized().dot(towards) + soft) / (2 * soft)))
         weight *= max(0.0, min(1.0, amount))
         if weight <= 0:
             continue
@@ -1618,14 +1752,26 @@ def _alone(obj):
     bpy.context.view_layer.objects.active = obj
 
 
-def quads(obj, faces=4000, symmetry=False):
+def quads(obj, faces=4000, symmetry=False, high_detail=False):
     """Rebuild a dense body as a light mesh of even four-sided faces, which shades, unwraps and bends better.
 
     Use it on a fused body before painting it: colour regions are lost. `faces` is about how
     many faces to aim for. Blender cannot do this for every mesh; then the body is left as it
-    was and the answer is False.
+    was and the answer is False. It is slow on dense bodies: many faces, or a body much denser
+    than a default fuse, are refused unless `high_detail=True`.
     """
-    obj = _ready(obj)
+    if isinstance(faces, bool) or not isinstance(faces, (int, float)) or not math.isfinite(faces) or int(faces) < 1:
+        raise ValueError('faces must be a positive number')
+    _limit(int(faces), QUADS_FACES, high_detail, 'faces', 'aim for fewer faces')
+    source = _object(obj)
+    if source.type == 'MESH':
+        # Count what Quadriflow would read, modifiers included, before anything is changed.
+        bpy.context.view_layer.update()
+        dense = len(source.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.polygons)
+        _limit(dense, QUADS_SOURCE_FACES, high_detail, f'{source.name!r} face count',
+               'rebuild it at a lower fuse or blob resolution first, or skip br.quads: paint, tint, sculpt and details '
+               'do not need it')
+    obj = _ready(source)
     spare = obj.data.copy()
     materials = list(obj.data.materials)
     _alone(obj)

@@ -681,6 +681,7 @@ class _ChangeWatch:
 
     def __init__(self):
         self.changed = {}
+        self.reshaped = {}  # Objects whose geometry was re-evaluated, in order: mesh diagnostics read these.
         self._handler = None
         try:
             bpy.context.evaluated_depsgraph_get()
@@ -692,7 +693,10 @@ class _ChangeWatch:
                 if len(self.changed) >= self.LIMIT:
                     return
                 try:
-                    self.changed[(type(update.id).__name__, update.id.name)] = True
+                    kind, name = type(update.id).__name__, update.id.name
+                    self.changed[(kind, name)] = True
+                    if kind == 'Object' and update.is_updated_geometry:
+                        self.reshaped[name] = True
                 except (ReferenceError, AttributeError):
                     continue
 
@@ -732,6 +736,26 @@ def _evidence(progress, changed, checks):
     """Fill a job's progress with what changed and what was checked, in a few hundred bytes."""
     progress['changed'] = changed
     progress['checks'] = checks or {'status': 'unverified', 'scope': 'arbitrary Python'}
+    return progress
+
+
+def _mesh_report(progress, watch):
+    """Add bounded mesh diagnostics for the objects this job created or reshaped; never changes them.
+
+    Only those objects are read (no scene scan, no depsgraph evaluation); the report says when
+    caps or a cut-short change list left some out. Diagnostics never fail the job.
+    """
+    try:
+        from . import mesh_diagnostics
+        created = list(progress.get('created_objects') or [])
+        names = created + [name for name in watch.reshaped if name not in created]
+        truncated = (progress.get('created_object_count', 0) > len(created)
+                     or len(watch.changed) >= watch.LIMIT)
+        report = mesh_diagnostics.diagnose(names, truncated=truncated)
+        if report:
+            progress['mesh'] = report
+    except Exception as error:
+        progress['mesh'] = {'complete': False, 'error': f'{type(error).__name__}: {error}'[:200]}
     return progress
 
 
@@ -808,7 +832,8 @@ def execute(root, code, label='Prompt edit', save_checkpoint=False, **kwargs):
         if len(json.dumps(value)) > 100000:
             value = {'truncated': True, 'text': str(value)[:100000]}
         res = dict(output=output.getvalue()[-100000:], result=value,
-                   progress=_evidence(_scene_progress(before_state), changed, scene_helpers.end_checks()))
+                   progress=_mesh_report(_evidence(_scene_progress(before_state), changed, scene_helpers.end_checks()),
+                                         watch))
         if before:
             res['before'] = before
         if after:
@@ -829,7 +854,7 @@ def execute(root, code, label='Prompt edit', save_checkpoint=False, **kwargs):
     except Exception:
         res = dict(failed=True, error=traceback.format_exc()[-12000:],
                     output=output.getvalue()[-100000:],
-                    progress=_evidence(*_after_job(before_state, watch)),
+                    progress=_mesh_report(_evidence(*_after_job(before_state, watch)), watch),
                     recovery='Fix the error in your script and continue. Do NOT restore the scene unless specifically instructed by the user.')
         if before:
             res['before'] = before
